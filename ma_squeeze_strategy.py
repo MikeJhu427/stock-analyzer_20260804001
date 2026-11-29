@@ -64,7 +64,7 @@ MA_SQUEEZE_DEFAULT_PARAMS = {
     "lookback_min_ret_pct": -3.0,
     "lookback_max_ret_pct": 15.0,
     "lookback_dump_drop_pct": -5.0,
-    "lookback_dump_vol_mult5": 1.5,
+    "lookback_dump_consec_days": 3,
     "overheat_vol_mult_5ma": 4.5,
     "overheat_high_ignition_score": 2
 }
@@ -755,8 +755,8 @@ class MASqueezeBreakoutStrategy:
         1. 守住起漲防線：基準日收盤 >= 突破日 t0_pos 之最低價。
         2. 月線趨勢向上：基準日收盤 >= 20MA 且 20MA 走平或上揚。
         3. 漲幅未失控：基準日收盤相對突破日收盤介於 -3.0% ~ +15.0%。
-        4. 突破後無帶量長黑出貨：(t0_pos+1 ~ end_pos) 不可出現單日跌幅 >= 5.0%（且收黑）
-           同時成交量 > 前一日 5 日均量 * 1.5 倍之出貨 K 棒。
+        4. 突破後無連續 3 日相對於突破日(t0)長黑出貨：(t0_pos+1 ~ end_pos) 不可出現連續 3 個交易日
+           同時符合「收黑 + 相對突破日收盤價跌幅 >= 5.0%」之出貨 K 棒。
         """
         req = ("Open", "Low", "Close")
         if any(c not in df.columns for c in req):
@@ -766,7 +766,6 @@ class MASqueezeBreakoutStrategy:
         min_ret = float(cfg["lookback_min_ret_pct"])
         max_ret = float(cfg["lookback_max_ret_pct"])
         dump_drop = float(cfg["lookback_dump_drop_pct"])
-        dump_vol_mult = float(cfg["lookback_dump_vol_mult5"])
 
         closes = pd.to_numeric(df["Close"], errors="coerce").astype(float).values
         opens = pd.to_numeric(df["Open"], errors="coerce").astype(float).values
@@ -796,25 +795,23 @@ class MASqueezeBreakoutStrategy:
             if c_now < ma20[end_pos] or ma20[end_pos] < ma20[end_pos - 1]:
                 return False
 
-        # (4) 突破後無帶量長黑出貨
-        vol_lots = None
-        if "Volume_Lots" in df.columns:
-            vol_lots = pd.to_numeric(df["Volume_Lots"], errors="coerce").astype(float).values
-        elif "Volume" in df.columns:
-            vol_lots = pd.to_numeric(df["Volume"], errors="coerce").astype(float).values / 1000.0
-
-        if vol_lots is not None:
-            vol_ma5 = pd.Series(vol_lots).rolling(5).mean().values
-            for j in range(t0_pos + 1, end_pos + 1):
-                if j <= 0:
-                    continue
-                if any(np.isnan([closes[j], closes[j - 1], opens[j], vol_lots[j], vol_ma5[j - 1]])):
-                    continue
-                if closes[j - 1] <= 0 or vol_ma5[j - 1] <= 0:
-                    continue
-                drop_pct_j = (closes[j] / closes[j - 1] - 1.0) * 100.0
-                if (closes[j] < opens[j]) and (drop_pct_j <= dump_drop) and (vol_lots[j] > vol_ma5[j - 1] * dump_vol_mult):
+        # (4) 突破後無連續 N 日相對於「突破日 t0」收黑長黑出貨
+        #     （連續 3 日同時滿足：收黑 + 相對突破日收盤價 c_t0 之跌幅 <= dump_drop）
+        dump_consec_req = max(1, int(cfg.get("lookback_dump_consec_days", 3)))
+        consec_dump = 0
+        for j in range(t0_pos + 1, end_pos + 1):
+            if j <= 0:
+                continue
+            if any(np.isnan([closes[j], opens[j]])):
+                continue
+            drop_vs_t0_pct = (closes[j] / c_t0 - 1.0) * 100.0
+            is_dump_j = (closes[j] < opens[j]) and (drop_vs_t0_pct <= dump_drop)
+            if is_dump_j:
+                consec_dump += 1
+                if consec_dump >= dump_consec_req:
                     return False
+            else:
+                consec_dump = 0
 
         return True
 
