@@ -65,6 +65,7 @@ MA_SQUEEZE_DEFAULT_PARAMS = {
     "lookback_max_ret_pct": 15.0,
     "lookback_dump_drop_pct": -5.0,
     "lookback_dump_consec_days": 3,
+    "lookback_max_fail_risk": 3,
     "overheat_vol_mult_5ma": 4.5,
     "overheat_high_ignition_score": 2
 }
@@ -709,7 +710,8 @@ class MASqueezeBreakoutStrategy:
 
             pass_arr[i] = True
             diag_arr[i] = "✅ 全部通過"
-            if ign_score_arr[i] >= lb_min_ign_score and ign_kbar_ok_arr[i]:
+            # 即使「具點火失敗風險」(kbar_ign_ok=False)也不因單次風險直接排除，改由回測區間累計 >= lookback_max_fail_risk(預設3次)才排除
+            if ign_score_arr[i] >= lb_min_ign_score:
                 lb_valid_arr[i] = True
             if ign_score_arr[i] == 3 and ign_kbar_ok_arr[i]:
                 ign_pass_arr[i] = True
@@ -846,6 +848,16 @@ class MASqueezeBreakoutStrategy:
         latest_t0 = start_pos + int(rel_hits[-1])
         if not MASqueezeBreakoutStrategy._is_breakout_alive(df, latest_t0, end_pos, params=params):
             return 0
+
+        cfg = MASqueezeBreakoutStrategy._merge_params(params)
+        max_fail_risk = max(1, int(cfg.get("lookback_max_fail_risk", 3)))
+        if "MA_Squeeze_Ignition_Score" in df.columns and "MA_Squeeze_Ignition_KBar_OK" in df.columns:
+            ign_sc_seg = pd.to_numeric(df["MA_Squeeze_Ignition_Score"].iloc[start_pos:end_pos], errors="coerce").fillna(0).values
+            kbar_ok_seg = df["MA_Squeeze_Ignition_KBar_OK"].iloc[start_pos:end_pos].fillna(False).astype(bool).values
+            fail_risk_cnt = int(np.sum((ign_sc_seg >= 1) & (~kbar_ok_seg)))
+            if fail_risk_cnt >= max_fail_risk:
+                return 0
+
         return int(len(rel_hits))
 
     @staticmethod
