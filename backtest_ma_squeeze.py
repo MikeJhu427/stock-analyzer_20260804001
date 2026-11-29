@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-均線壓縮一陽穿多線（v11）歷史回測驗證腳本
+均線壓縮一陽穿多線（v11）歷史回測驗證腳本 v2
 ==================================================
-用途：
-  使用 2024~2025（可自訂區間）台股歷史日線資料，客觀驗證 ma_squeeze_strategy.py (v11)
-  的真實歷史勝率、盈虧比、期望值、獲利因子與最大回撤（MDD）。
-
-預設交易規則（無未來函數）：
+更新重點（v2 出場邏輯）：
+  移除 10MA 移動停利（避免壓縮剛起漲時於成本區被洗出場），改採「爆量行為停利」：
   1. 訊號日 t：MA_Squeeze_Pass == True（自動往前多抓 2 年暖機期，確保 120MA 與 12 個月還原月KD準確）。
   2. 進場日 t+1：以隔日開盤價買進（自動排除一字漲停鎖死無法買進之虛假交易）。
   3. 出場規則（收盤確認制，以觸發當日收盤價平倉）：
      - 硬停損：收盤價 < 訊號日 t 最低價（起漲防線）。
-     - 移動停利：進場次日（t+2）起，收盤價 < 10MA（可透過 --trail-ma 改為 5MA）。
+     - 停利 A（爆量長上影）：進場次日（t+2）起，盤中曾高於進場開盤價，當日成交量 >= 前日 5MA 均量 * 1.8 倍，
+       當日總振幅 >= 2.0%，且上影線佔整體振幅 >= 40%（高檔爆量出貨避雷針）。
+     - 停利 B（跌破爆量關鍵支撐）：持倉期間每出現「爆量 K 棒」（成交量 >= 前日 5MA 均量 * 1.5 倍，
+       對齊朱氏大量變盤線規格），且該日低點高於硬停損價時，即動態建立／上移「爆量關鍵支撐價（該爆量 K 棒最低點）」；
+       後續交易日只要收盤價 < 爆量關鍵支撐價，即停利出場。
      - 最長持有：超過 --max-hold（預設 60 個交易日）強制平倉。
   4. 摩擦成本：單筆統一扣除 0.585%（買賣手續費 0.1425%*2 + 證交稅 0.3%）。
 
 使用範例：
   # 快速測試指定標的
-  python backtest_ma_squeeze.py --tickers 6147,6909,2344,3029 --start 2024-01-01 --end 2026-04-30
+  python backtest_ma_squeeze_v2.py --tickers 6147,6909,2344,3029 --start 2024-01-01 --end 2026-04-30
 
   # 全市場普通股 2024~2025 完整回測（150 元以下）
-  python backtest_ma_squeeze.py --start 2024-01-01 --end 2025-12-31 --max-price 150
+  python backtest_ma_squeeze_v2.py --start 2024-01-01 --end 2025-12-31 --max-price 150
 """
 
 import argparse
@@ -116,21 +117,31 @@ def simulate_stock_trades(
     end_ts: pd.Timestamp,
     twii_bull_map: Dict[pd.Timestamp, bool],
     max_price: float = 150.0,
-    trail_ma_period: int = 10,
     max_hold_days: int = 60,
-    round_trip_cost: float = 0.00585
+    round_trip_cost: float = 0.00585,
+    upper_shadow_vol_mult: float = 1.8,
+    upper_shadow_ratio_th: float = 0.40,
+    upper_shadow_min_amp_pct: float = 2.0,
+    pivot_vol_mult: float = 1.5
 ) -> List[Dict]:
     """
-    針對單一標的執行逐日無未來函數回測模擬。
+    針對單一標的執行逐日無未來函數回測模擬（v2 爆量行為停利制）。
     - 訊號日 t 須落在 [start_ts, end_ts]。
     - 隔日 t+1 開盤買進；同一標的持倉期間不重複開倉。
+    - 出場順序：
+      1. 硬停損：收盤價 < 訊號日 t 最低價。
+      2. 爆量長上影停利：進場次日起，盤中曾高於進場開盤價、當日量 >= 前日 5MA 均量 * upper_shadow_vol_mult、
+         振幅 >= upper_shadow_min_amp_pct%、且上影線佔總振幅 >= upper_shadow_ratio_th。
+      3. 跌破爆量關鍵支撐停利：收盤價 < 持倉期間建立之爆量關鍵支撐價（大量變盤線低點）。
+      4. 每日收盤若未出場且當日為爆量 K 棒（量 >= 前日 5MA * pivot_vol_mult），
+         且當日最低價 > 硬停損價，則向上更新爆量關鍵支撐價（只上移不下移，保護獲利）。
     """
     if df is None or df.empty or len(df) < 130:
         return []
 
     work = df.copy()
     work["Volume_Lots"] = work["Volume"] / 1000.0
-    work["Trail_MA"] = work["Close"].rolling(trail_ma_period).mean()
+    work["Vol_MA5"] = work["Volume_Lots"].rolling(5).mean()
 
     sq_res = msq.MASqueezeBreakoutStrategy.evaluate(work)
     for col in sq_res.columns:
@@ -141,7 +152,9 @@ def simulate_stock_trades(
     highs = work["High"].values
     lows = work["Low"].values
     closes = work["Close"].values
-    trail_mas = work["Trail_MA"].values
+    vols = work["Volume_Lots"].values
+    vol_ma5s = work["Vol_MA5"].values
+
     pass_flags = work["MA_Squeeze_Pass"].fillna(False).astype(bool).values
     ign_scores = work["MA_Squeeze_Ignition_Score"].fillna(0).astype(int).values
     ign_kbar_oks = work["MA_Squeeze_Ignition_KBar_OK"].fillna(False).astype(bool).values
@@ -182,6 +195,9 @@ def simulate_stock_trades(
             continue
 
         hard_stop = float(lows[i])
+        key_vol_support: Optional[float] = None
+        key_vol_support_date: str = "-"
+
         exit_idx = min(n - 1, entry_idx + max_hold_days)
         exit_reason = "到期平倉"
 
@@ -189,22 +205,57 @@ def simulate_stock_trades(
         min_low_seen = entry_low
 
         for j in range(entry_idx, min(n, entry_idx + max_hold_days + 1)):
-            if highs[j] > max_high_seen:
-                max_high_seen = float(highs[j])
-            if lows[j] < min_low_seen:
-                min_low_seen = float(lows[j])
+            o_j = float(opens[j])
+            h_j = float(highs[j])
+            l_j = float(lows[j])
+            c_j = float(closes[j])
+            v_j = float(vols[j])
+            prev_c_j = float(closes[j - 1]) if j > 0 else c_j
+            prev_vma5 = float(vol_ma5s[j - 1]) if (j > 0 and pd.notna(vol_ma5s[j - 1])) else np.nan
+
+            if h_j > max_high_seen:
+                max_high_seen = h_j
+            if l_j < min_low_seen:
+                min_low_seen = l_j
 
             # 1. 硬停損優先（收盤跌破訊號日最低點）
-            if closes[j] < hard_stop:
+            if c_j < hard_stop:
                 exit_idx = j
                 exit_reason = "硬停損(破起漲低點)"
                 break
 
-            # 2. 移動停利（進場次日起，收盤跌破移動停利均線）
-            if j > entry_idx and pd.notna(trail_mas[j]) and closes[j] < trail_mas[j]:
+            # 2. 停利 A：爆量長上影（進場次日起檢核）
+            if j > entry_idx and pd.notna(prev_vma5) and prev_vma5 > 0 and prev_c_j > 0:
+                total_range = h_j - l_j
+                amp_pct = (total_range / prev_c_j) * 100.0
+                if total_range > 0:
+                    ushadow_ratio = (h_j - max(o_j, c_j)) / total_range
+                else:
+                    ushadow_ratio = 0.0
+
+                is_vol_spike_shadow = (
+                    (h_j > entry_open)
+                    and (v_j >= prev_vma5 * upper_shadow_vol_mult)
+                    and (amp_pct >= upper_shadow_min_amp_pct)
+                    and (ushadow_ratio >= upper_shadow_ratio_th)
+                )
+                if is_vol_spike_shadow:
+                    exit_idx = j
+                    exit_reason = "停利(爆量長上影)"
+                    break
+
+            # 3. 停利 B：跌破爆量關鍵支撐（需於前幾日已建立爆量支撐後，當日收盤跌破）
+            if key_vol_support is not None and c_j < key_vol_support:
                 exit_idx = j
-                exit_reason = f"移動停利(破{trail_ma_period}MA)"
+                exit_reason = f"停利(破爆量關鍵支撐{key_vol_support:.2f})"
                 break
+
+            # 4. 動態更新爆量關鍵支撐（持倉期間出現爆量 K 棒且低點高於硬停損，只上移不下移）
+            if pd.notna(prev_vma5) and prev_vma5 > 0 and v_j >= prev_vma5 * pivot_vol_mult:
+                if l_j > hard_stop:
+                    if key_vol_support is None or l_j > key_vol_support:
+                        key_vol_support = l_j
+                        key_vol_support_date = dates[j].strftime("%Y-%m-%d")
 
         exit_price = float(closes[exit_idx])
         gross_ret = (exit_price / entry_open - 1.0) * 100.0
@@ -235,6 +286,8 @@ def simulate_stock_trades(
             "持有天數": hold_days,
             "訊號收盤價": round(sig_close, 2),
             "硬停損價": round(hard_stop, 2),
+            "爆量關鍵支撐價": round(key_vol_support, 2) if key_vol_support is not None else np.nan,
+            "爆量支撐日期": key_vol_support_date,
             "進場開盤價": round(entry_open, 2),
             "出場收盤價": round(exit_price, 2),
             "毛報酬(%)": round(gross_ret, 2),
@@ -317,7 +370,7 @@ def compute_performance_summary(trades_df: pd.DataFrame, group_name: str = "全�
 
 
 def build_summary_table(trades_df: pd.DataFrame) -> pd.DataFrame:
-    """產出總覽與多維度分層績效表（整體、點火分級、大盤環境、年度）。"""
+    """產出總覽與多維度分層績效表（整體、點火分級、出場原因、大盤環境、年度）。"""
     rows = [compute_performance_summary(trades_df, "【全部訊號總覽】")]
     if trades_df.empty:
         return pd.DataFrame(rows)
@@ -367,7 +420,6 @@ def export_report(summary_df: pd.DataFrame, trades_df: pd.DataFrame, output_path
 def run_backtest(args):
     start_ts = pd.to_datetime(args.start).normalize()
     end_ts = pd.to_datetime(args.end).normalize()
-    # 往前多抓 2 年暖機期（確保 120MA 與 12 個月還原月KD準確），往後多抓 120 日供期末持倉完成出場
     dl_start = (start_ts - datetime.timedelta(days=730)).strftime("%Y-%m-%d")
     dl_end = (end_ts + datetime.timedelta(days=120)).strftime("%Y-%m-%d")
 
@@ -385,7 +437,11 @@ def run_backtest(args):
         target_map = core.BearMarketSafeHavenStrategy.filter_common_stocks(stock_dict)
 
     tickers = list(target_map.keys())
-    print(f"📌 預計檢測標的數：{len(tickers)} 檔 | 股價上限：{args.max_price if args.max_price > 0 else '不限'} | 移動停利：{args.trail_ma}MA | 最長持有：{args.max_hold} 日")
+    print(
+        f"📌 預計檢測標的數：{len(tickers)} 檔 | 股價上限：{args.max_price if args.max_price > 0 else '不限'} | "
+        f"停利：爆量長上影(量>={args.upper_shadow_vol_mult}x,上影>={args.upper_shadow_ratio*100:.0f}%) 或 "
+        f"破爆量支撐(量>={args.pivot_vol_mult}x低點) | 最長持有：{args.max_hold} 日"
+    )
 
     twii_bull_map = fetch_twii_regime_map(dl_start, dl_end, session)
     all_trades: List[Dict] = []
@@ -421,9 +477,12 @@ def run_backtest(args):
                         end_ts=end_ts,
                         twii_bull_map=twii_bull_map,
                         max_price=float(args.max_price),
-                        trail_ma_period=int(args.trail_ma),
                         max_hold_days=int(args.max_hold),
-                        round_trip_cost=float(args.fee_pct)
+                        round_trip_cost=float(args.fee_pct),
+                        upper_shadow_vol_mult=float(args.upper_shadow_vol_mult),
+                        upper_shadow_ratio_th=float(args.upper_shadow_ratio),
+                        upper_shadow_min_amp_pct=float(args.upper_shadow_min_amp),
+                        pivot_vol_mult=float(args.pivot_vol_mult)
                     )
                     all_trades.extend(t_trades)
                 except Exception:
@@ -445,12 +504,16 @@ def run_backtest(args):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="均線壓縮一陽穿多線 (v11) 歷史回測驗證腳本")
+    parser = argparse.ArgumentParser(description="均線壓縮一陽穿多線 (v11) 歷史回測驗證腳本 v2（爆量行為停利制）")
     parser.add_argument("--start", type=str, default="2024-01-01", help="回測起始日 (YYYY-MM-DD)")
     parser.add_argument("--end", type=str, default="2025-12-31", help="回測結束日 (YYYY-MM-DD)")
     parser.add_argument("--tickers", type=str, default="", help="指定股票代號，逗號分隔（留空則掃描全市場普通股）")
     parser.add_argument("--max-price", type=float, default=150.0, help="訊號日收盤價上限（0 代表不限）")
-    parser.add_argument("--trail-ma", type=int, default=10, help="移動停利均線天數（預設 10MA，可改 5）")
+    parser.add_argument("--trail-ma", type=int, default=10, help="（相容舊版 Workflow 保留參數，v2 已改為爆量行為停利，此參數不影響出場）")
+    parser.add_argument("--upper-shadow-vol-mult", type=float, default=1.8, help="爆量長上影停利：量比門檻（對前日 5MA，預設 1.8）")
+    parser.add_argument("--upper-shadow-ratio", type=float, default=0.40, help="爆量長上影停利：上影線佔總振幅門檻（預設 0.40）")
+    parser.add_argument("--upper-shadow-min-amp", type=float, default=2.0, help="爆量長上影停利：最低日振幅百分比（預設 2.0%）")
+    parser.add_argument("--pivot-vol-mult", type=float, default=1.5, help="爆量關鍵支撐：爆量 K 棒量比門檻（對前日 5MA，預設 1.5）")
     parser.add_argument("--max-hold", type=int, default=60, help="單筆最長持有交易日數（預設 60）")
     parser.add_argument("--fee-pct", type=float, default=0.00585, help="單筆來回交易成本比例（預設 0.00585）")
     parser.add_argument("--chunk-size", type=int, default=40, help="每批下載標的數（預設 40）")
