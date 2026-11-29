@@ -38,6 +38,7 @@ MA_SQUEEZE_DEFAULT_PARAMS = {
     "open_above_ma_max_pct": 2.0,
     "min_vol_mult_5ma": 1.8,
     "min_vol_lots": 1500.0,
+    "min_turnover_twd": 50_000_000.0,
     "kd_low_lookback": 5,
     "kd_div_lookback": 20,
     "kd_high_zone_th": 70.0,
@@ -46,7 +47,7 @@ MA_SQUEEZE_DEFAULT_PARAMS = {
     "macd_prior_min_pct": -0.25,
     "macd_cur_min_hist": -0.10,
     "macd_cur_max_pct": 1.50,
-    "ignition_bb_break_pct": 1.5,
+    "ignition_bb_break_pct": 1.0,
     "ignition_max_upper_shadow_pct": 1.0,
     "ignition_high_lookback": 60,
     "ignition_min_kd_spread": 12.0,
@@ -58,7 +59,12 @@ MA_SQUEEZE_DEFAULT_PARAMS = {
     "monthly_kd_m1": 3,
     "monthly_kd_m2": 3,
     "monthly_kd_gc_lookback_months": 12,
-    "monthly_kd_flat_tol": 1e-6
+    "monthly_kd_flat_tol": 1e-6,
+    "lookback_min_ignition_score": 1,
+    "lookback_min_ret_pct": -3.0,
+    "lookback_max_ret_pct": 15.0,
+    "lookback_dump_drop_pct": -3.5,
+    "lookback_dump_vol_mult5": 1.5
 }
 
 
@@ -287,8 +293,10 @@ class MASqueezeBreakoutStrategy:
                 "MA_Squeeze_BBW_Pct",
                 "MA_Squeeze_Vol_Mult5",
                 "MA_Squeeze_Ignition_Score",
+                "MA_Squeeze_Ignition_KBar_OK",
                 "MA_Squeeze_Ignition_Pass",
-                "MA_Squeeze_Ignition_Label"
+                "MA_Squeeze_Ignition_Label",
+                "MA_Squeeze_Lookback_Valid"
             ])
 
         res = pd.DataFrame(index=df.index)
@@ -298,8 +306,10 @@ class MASqueezeBreakoutStrategy:
         res["MA_Squeeze_BBW_Pct"] = np.nan
         res["MA_Squeeze_Vol_Mult5"] = np.nan
         res["MA_Squeeze_Ignition_Score"] = 0
+        res["MA_Squeeze_Ignition_KBar_OK"] = False
         res["MA_Squeeze_Ignition_Pass"] = False
         res["MA_Squeeze_Ignition_Label"] = "0/3(無)"
+        res["MA_Squeeze_Lookback_Valid"] = False
 
         if len(df) < 66:
             return res
@@ -360,6 +370,8 @@ class MASqueezeBreakoutStrategy:
         open_above_pct = float(cfg["open_above_ma_max_pct"])
         min_vol_mult_5ma = float(cfg["min_vol_mult_5ma"])
         min_vol_lots = float(cfg["min_vol_lots"])
+        min_turnover_twd = float(cfg["min_turnover_twd"])
+        lb_min_ign_score = int(cfg["lookback_min_ignition_score"])
 
         kd_low_lb = int(cfg["kd_low_lookback"])
         kd_div_lb = int(cfg["kd_div_lookback"])
@@ -389,6 +401,7 @@ class MASqueezeBreakoutStrategy:
         ign_kbar_ok_arr = np.zeros(len(work), dtype=bool)
         ign_pass_arr = np.zeros(len(work), dtype=bool)
         ign_label_arr = np.full(len(work), "0/3(無)", dtype=object)
+        lb_valid_arr = np.zeros(len(work), dtype=bool)
 
         start_idx = max(60 + sq_win, chop_win + 1, macd_prior_lb + 1, kd_div_lb + 1)
 
@@ -595,6 +608,11 @@ class MASqueezeBreakoutStrategy:
                 diag_arr[i] = f"未過3:成交量{v_i:.0f}張<={min_vol_lots:.0f}張"
                 continue
 
+            turnover_twd_i = c_i * v_i * 1000.0
+            if turnover_twd_i < min_turnover_twd:
+                diag_arr[i] = f"未過3:成交額{turnover_twd_i / 1e6:.1f}M<{min_turnover_twd / 1e6:.0f}M"
+                continue
+
             # ------------------------------------------
             # 條件 4：雙指標低檔同步翻多共振（KD 近 5 日低點平滑上升無頂背離 + MACD 綠柱收斂翻揚）
             # ------------------------------------------
@@ -666,6 +684,8 @@ class MASqueezeBreakoutStrategy:
 
             pass_arr[i] = True
             diag_arr[i] = "✅ 全部通過"
+            if ign_score_arr[i] >= lb_min_ign_score and ign_kbar_ok_arr[i]:
+                lb_valid_arr[i] = True
             if ign_score_arr[i] == 3 and ign_kbar_ok_arr[i]:
                 ign_pass_arr[i] = True
 
@@ -675,8 +695,10 @@ class MASqueezeBreakoutStrategy:
         res["MA_Squeeze_BBW_Pct"] = bbw_arr
         res["MA_Squeeze_Vol_Mult5"] = vol_mult_arr
         res["MA_Squeeze_Ignition_Score"] = ign_score_arr
+        res["MA_Squeeze_Ignition_KBar_OK"] = ign_kbar_ok_arr
         res["MA_Squeeze_Ignition_Pass"] = ign_pass_arr
         res["MA_Squeeze_Ignition_Label"] = ign_label_arr
+        res["MA_Squeeze_Lookback_Valid"] = lb_valid_arr
         return res
 
     @staticmethod
@@ -695,35 +717,124 @@ class MASqueezeBreakoutStrategy:
         }
 
     @staticmethod
+    def _is_breakout_alive(
+        df: pd.DataFrame,
+        t0_pos: int,
+        end_pos: int,
+        params: Optional[Dict] = None
+    ) -> bool:
+        """
+        檢核近 30 日內最近一次突破日 t0_pos 至基準日 end_pos 是否仍「存活且未遭主力帶量出貨」：
+        1. 守住起漲防線：基準日收盤 >= 突破日 t0_pos 之最低價。
+        2. 月線趨勢向上：基準日收盤 >= 20MA 且 20MA 走平或上揚。
+        3. 漲幅未失控：基準日收盤相對突破日收盤介於 -3.0% ~ +15.0%。
+        4. 突破後無帶量長黑出貨：(t0_pos+1 ~ end_pos) 不可出現單日跌幅 >= 3.5%（且收黑）
+           同時成交量 > 前一日 5 日均量 * 1.5 倍之出貨 K 棒。
+        """
+        req = ("Open", "Low", "Close")
+        if any(c not in df.columns for c in req):
+            return True
+
+        cfg = MASqueezeBreakoutStrategy._merge_params(params)
+        min_ret = float(cfg["lookback_min_ret_pct"])
+        max_ret = float(cfg["lookback_max_ret_pct"])
+        dump_drop = float(cfg["lookback_dump_drop_pct"])
+        dump_vol_mult = float(cfg["lookback_dump_vol_mult5"])
+
+        closes = pd.to_numeric(df["Close"], errors="coerce").astype(float).values
+        opens = pd.to_numeric(df["Open"], errors="coerce").astype(float).values
+        lows = pd.to_numeric(df["Low"], errors="coerce").astype(float).values
+
+        c_now = closes[end_pos]
+        c_t0 = closes[t0_pos]
+        l_t0 = lows[t0_pos]
+        if any(np.isnan([c_now, c_t0, l_t0])) or c_t0 <= 0:
+            return False
+
+        # (1) 守住起漲防線
+        if c_now < l_t0:
+            return False
+
+        # (2) 漲幅未失控（-3% ~ +15%）
+        ret_pct = (c_now / c_t0 - 1.0) * 100.0
+        if ret_pct < min_ret or ret_pct > max_ret:
+            return False
+
+        # (3) 站穩月線且月線走平或上揚
+        if "MA20" in df.columns:
+            ma20 = pd.to_numeric(df["MA20"], errors="coerce").astype(float).values
+        else:
+            ma20 = pd.Series(closes).rolling(20).mean().values
+        if end_pos >= 1 and pd.notna(ma20[end_pos]) and pd.notna(ma20[end_pos - 1]):
+            if c_now < ma20[end_pos] or ma20[end_pos] < ma20[end_pos - 1]:
+                return False
+
+        # (4) 突破後無帶量長黑出貨
+        vol_lots = None
+        if "Volume_Lots" in df.columns:
+            vol_lots = pd.to_numeric(df["Volume_Lots"], errors="coerce").astype(float).values
+        elif "Volume" in df.columns:
+            vol_lots = pd.to_numeric(df["Volume"], errors="coerce").astype(float).values / 1000.0
+
+        if vol_lots is not None:
+            vol_ma5 = pd.Series(vol_lots).rolling(5).mean().values
+            for j in range(t0_pos + 1, end_pos + 1):
+                if j <= 0:
+                    continue
+                if any(np.isnan([closes[j], closes[j - 1], opens[j], vol_lots[j], vol_ma5[j - 1]])):
+                    continue
+                if closes[j - 1] <= 0 or vol_ma5[j - 1] <= 0:
+                    continue
+                drop_pct_j = (closes[j] / closes[j - 1] - 1.0) * 100.0
+                if (closes[j] < opens[j]) and (drop_pct_j <= dump_drop) and (vol_lots[j] > vol_ma5[j - 1] * dump_vol_mult):
+                    return False
+
+        return True
+
+    @staticmethod
     def count_lookback_passes(
         df: Optional[pd.DataFrame],
         base_offset: int = 0,
-        lookback_days: int = 30
+        lookback_days: int = 30,
+        params: Optional[Dict] = None
     ) -> int:
         """
         統計基準日（不含基準日當天）往前 lookback_days 個交易日內，
-        符合「均線壓縮一陽穿多線」(MA_Squeeze_Pass == True) 的總次數。
-        例如 base_offset=0、lookback_days=30 時，檢查 iloc[-31:-1]（前 1~30 個交易日）。
+        符合「均線壓縮一陽穿多線」且「點火強度 >= 1/3（無失敗風險）」之有效突破次數；
+        同時對最近一次突破日執行「突破存活檢核」與「無帶量長黑出貨」檢核，若已失效則歸零。
         """
-        if df is None or df.empty or "MA_Squeeze_Pass" not in df.columns:
+        if df is None or df.empty:
             return 0
+        flag_col = "MA_Squeeze_Lookback_Valid" if "MA_Squeeze_Lookback_Valid" in df.columns else "MA_Squeeze_Pass"
+        if flag_col not in df.columns:
+            return 0
+
         n = len(df)
         end_pos = n - 1 - int(base_offset)
         if end_pos <= 0:
             return 0
         start_pos = max(0, end_pos - int(lookback_days))
-        seg = df["MA_Squeeze_Pass"].iloc[start_pos:end_pos]
-        return int(seg.fillna(False).astype(bool).sum())
+        seg = df[flag_col].iloc[start_pos:end_pos].fillna(False).astype(bool).values
+        rel_hits = np.where(seg)[0]
+        if len(rel_hits) == 0:
+            return 0
+
+        latest_t0 = start_pos + int(rel_hits[-1])
+        if not MASqueezeBreakoutStrategy._is_breakout_alive(df, latest_t0, end_pos, params=params):
+            return 0
+        return int(len(rel_hits))
 
     @staticmethod
     def count_ignition_lookback_passes(
         df: Optional[pd.DataFrame],
         base_offset: int = 0,
-        lookback_days: int = 30
+        lookback_days: int = 30,
+        params: Optional[Dict] = None
     ) -> int:
         """
         統計基準日（不含基準日當天）往前 lookback_days 個交易日內，
-        同時滿足「均線壓縮一陽穿多線」且「3 項飆股點火特徵全中」(MA_Squeeze_Ignition_Pass == True) 的總次數。
+        同時滿足「均線壓縮一陽穿多線」、「3 項飆股點火全中」且「K 棒品質達標」的總次數；
+        若最近一次突破未通過存活與無帶量出貨檢核，則歸零。
         """
         if df is None or df.empty or "MA_Squeeze_Ignition_Pass" not in df.columns:
             return 0
@@ -732,8 +843,15 @@ class MASqueezeBreakoutStrategy:
         if end_pos <= 0:
             return 0
         start_pos = max(0, end_pos - int(lookback_days))
-        seg = df["MA_Squeeze_Ignition_Pass"].iloc[start_pos:end_pos]
-        return int(seg.fillna(False).astype(bool).sum())
+        seg = df["MA_Squeeze_Ignition_Pass"].iloc[start_pos:end_pos].fillna(False).astype(bool).values
+        rel_hits = np.where(seg)[0]
+        if len(rel_hits) == 0:
+            return 0
+
+        latest_t0 = start_pos + int(rel_hits[-1])
+        if not MASqueezeBreakoutStrategy._is_breakout_alive(df, latest_t0, end_pos, params=params):
+            return 0
+        return int(len(rel_hits))
 
     @staticmethod
     def get_lead_metrics(
