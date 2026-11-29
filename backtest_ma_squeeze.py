@@ -1,30 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-均線壓縮一陽穿多線（v11）歷史回測驗證腳本 v4（分批鎖利＋20MA波段抱單制）
-==========================================================================
-更新重點（v4 出場邏輯：方案 B 分批停利 ＋ 方案 A 防微破洗盤）：
+均線壓縮一陽穿多線（v11）歷史回測驗證腳本 v5（全倉守硬停損＋連2日破20MA抱滿波段＋過熱濾網）
+========================================================================================
+更新重點（v5 出場與進場過熱濾網）：
   1. 訊號日 t：MA_Squeeze_Pass == True（自動往前多抓 2 年暖機期，確保 120MA 與 12 個月還原月KD準確）。
-  2. 進場日 t+1：以隔日開盤價買進（自動排除一字漲停鎖死無法買進之虛假交易）。
-  3. 出場規則（收盤確認制，以觸發當日收盤價平倉）：
-     - 【硬停損（全倉 100%）】：收盤價 < 訊號日 t 最低價（起漲防線），立即全倉出場。
-     - 【第一段停利（先賣 50% 鎖利）】：持倉 100% 期間，滿足以下任一條件即先獲利了結 50%：
-       (A) 高檔爆量長上影：進場滿 3 個交易日後，盤中最高價 >= 進場價 * 1.15（+15%），
-           當日量 >= 前日 5MA * 1.8 倍、振幅 >= 2.0%、上影線佔總振幅 >= 40%。
-       (B) 防微破洗盤之爆量關鍵支撐：爆量 K 棒（量 >= 前日 5MA * 1.5 倍）且最低價 >= 進場價 * 1.05（+5%）
-           動態建立／上移支撐價；後續須滿足「連續 2 日收盤跌破支撐價」或「單日帶量黑 K（量 >= 前日 5MA）
-           收盤深破支撐逾 -2.5%」，才觸發先賣 50%（濾除像 -0.7% 的量縮微破洗盤）。
-     - 【第二段停利（剩餘 50% 沿 20MA 抱波段）】：第一段鎖利後，剩餘 50% 部位改守 20MA（月線）：
-       連續 2 個交易日收盤跌破 20MA 即全清出場（若跌破硬停損亦立即全清）。
+  2. 進場濾網（可選，預設開啟）：
+     - --max-vol-mult（預設 4.0）：排除突破量比(5MA) 超過上限之爆天量追高訊號（0 代表不限）。
+     - --exclude-overheat（預設啟用，可用 --no-exclude-overheat 關閉）：排除 MA_Squeeze_Overheat_Flag == True
+       （即爆量過熱 >= 4.5x 或高點火 >= 2/3）之追高訊號，專注捕捉剛啟動之低過熱主升段。
+  3. 進場日 t+1：以隔日開盤價全倉（100%）買進（自動排除一字漲停鎖死無法買進之虛假交易）。
+  4. 出場規則（收盤確認制，全倉 100% 進出以完整吃滿主升段）：
+     - 【硬停損】：收盤價 < 訊號日 t 最低價（起漲防線），立即全清出場。
+     - 【波段移動停利】：進場次日（t+2）起，連續 2 個交易日收盤價 < 20MA（月線）即全清出場
+       （可透過 --ma20-confirm-days 調整確認天數）。
      - 【最長持有】：超過 --max-hold（預設 60 個交易日）強制全清。
-  4. 摩擦成本：各段出場皆扣除 0.585%（買賣手續費 0.1425%*2 + 證交稅 0.3%），分批出場以 50%/50% 加權計算淨報酬。
+  5. 摩擦成本：單筆統一扣除 0.585%（買賣手續費 0.1425%*2 + 證交稅 0.3%）。
 
 使用範例：
-  # 快速測試指定標的
-  python backtest_ma_squeeze_v4.py --tickers 6147,6909,2344,3029 --start 2025-08-01 --end 2026-08-31
+  # 1. 指定標的驗證（預設排除過熱與量比>4.0x）
+  python backtest_ma_squeeze_v5.py --tickers 6147,6909,2344,3029 --start 2025-08-01 --end 2026-08-31
 
-  # 全市場普通股 2024~2025 完整回測（150 元以下）
-  python backtest_ma_squeeze_v4.py --start 2024-01-01 --end 2025-12-31 --max-price 150
+  # 2. 全市場普通股完整回測（含過熱濾網）
+  python backtest_ma_squeeze_v5.py --start 2025-08-01 --end 2026-08-31 --max-price 150
+
+  # 3. 關閉過熱濾網、僅測試純全倉抱 20MA 出場效果
+  python backtest_ma_squeeze_v5.py --start 2025-08-01 --end 2026-08-31 --no-exclude-overheat --max-vol-mult 0
 """
 
 import argparse
@@ -121,26 +122,18 @@ def simulate_stock_trades(
     max_price: float = 150.0,
     max_hold_days: int = 60,
     round_trip_cost: float = 0.00585,
-    upper_shadow_vol_mult: float = 1.8,
-    upper_shadow_ratio_th: float = 0.40,
-    upper_shadow_min_amp_pct: float = 2.0,
-    upper_shadow_min_profit_pct: float = 15.0,
-    upper_shadow_min_hold_days: int = 3,
-    pivot_vol_mult: float = 1.5,
-    pivot_min_profit_pct: float = 5.0,
-    support_confirm_days: int = 2,
-    support_deep_break_pct: float = 2.5,
-    ma20_confirm_days: int = 2
+    ma20_confirm_days: int = 2,
+    max_vol_mult: float = 4.0,
+    exclude_overheat: bool = True
 ) -> List[Dict]:
     """
-    針對單一標的執行逐日無未來函數回測模擬（v4 分批鎖利＋20MA波段抱單制）。
+    針對單一標的執行逐日無未來函數回測模擬（v5 全倉守硬停損＋連2日破20MA抱滿波段）。
     """
     if df is None or df.empty or len(df) < 130:
         return []
 
     work = df.copy()
     work["Volume_Lots"] = work["Volume"] / 1000.0
-    work["Vol_MA5"] = work["Volume_Lots"].rolling(5).mean()
     work["MA20"] = work["Close"].rolling(20).mean()
 
     sq_res = msq.MASqueezeBreakoutStrategy.evaluate(work)
@@ -152,8 +145,6 @@ def simulate_stock_trades(
     highs = work["High"].values
     lows = work["Low"].values
     closes = work["Close"].values
-    vols = work["Volume_Lots"].values
-    vol_ma5s = work["Vol_MA5"].values
     ma20s = work["MA20"].values
 
     pass_flags = work["MA_Squeeze_Pass"].fillna(False).astype(bool).values
@@ -162,6 +153,18 @@ def simulate_stock_trades(
     ign_labels = work["MA_Squeeze_Ignition_Label"].astype(str).values
     spreads = work["MA_Squeeze_Spread_Pct"].values
     vol_mults = work["MA_Squeeze_Vol_Mult5"].values
+
+    if "MA_Squeeze_Overheat_Flag" in work.columns:
+        oh_flags = work["MA_Squeeze_Overheat_Flag"].fillna(False).astype(bool).values
+    else:
+        oh_flags = (
+            ((pd.Series(vol_mults).fillna(0.0).values >= 4.5) | (ign_scores >= 2))
+        )
+
+    if "MA_Squeeze_Overheat_Tags" in work.columns:
+        oh_tags = work["MA_Squeeze_Overheat_Tags"].fillna("").astype(str).values
+    else:
+        oh_tags = np.full(len(work), "", dtype=object)
 
     trades: List[Dict] = []
     n = len(work)
@@ -184,6 +187,15 @@ def simulate_stock_trades(
             i += 1
             continue
 
+        vm_val = float(vol_mults[i]) if pd.notna(vol_mults[i]) else np.nan
+        if max_vol_mult > 0 and pd.notna(vm_val) and vm_val > max_vol_mult:
+            i += 1
+            continue
+
+        if exclude_overheat and bool(oh_flags[i]):
+            i += 1
+            continue
+
         entry_idx = i + 1
         entry_open = float(opens[entry_idx])
         entry_high = float(highs[entry_idx])
@@ -196,16 +208,7 @@ def simulate_stock_trades(
             continue
 
         hard_stop = float(lows[i])
-        key_vol_support: Optional[float] = None
-        key_vol_support_date: str = "-"
-        consec_below_support = 0
-
-        half_exited = False
-        half_exit_price: Optional[float] = None
-        half_exit_date: str = "-"
-        half_exit_reason: str = "-"
         consec_below_ma20 = 0
-
         exit_idx = min(n - 1, entry_idx + max_hold_days)
         exit_reason = "到期平倉"
 
@@ -213,13 +216,9 @@ def simulate_stock_trades(
         min_low_seen = entry_low
 
         for j in range(entry_idx, min(n, entry_idx + max_hold_days + 1)):
-            o_j = float(opens[j])
             h_j = float(highs[j])
             l_j = float(lows[j])
             c_j = float(closes[j])
-            v_j = float(vols[j])
-            prev_c_j = float(closes[j - 1]) if j > 0 else c_j
-            prev_vma5 = float(vol_ma5s[j - 1]) if (j > 0 and pd.notna(vol_ma5s[j - 1])) else np.nan
             ma20_j = float(ma20s[j]) if pd.notna(ma20s[j]) else np.nan
 
             if h_j > max_high_seen:
@@ -227,97 +226,25 @@ def simulate_stock_trades(
             if l_j < min_low_seen:
                 min_low_seen = l_j
 
-            # 1. 硬停損優先（無論全倉或半倉，收盤跌破訊號日最低點即全清）
+            # 1. 硬停損優先（收盤跌破訊號日最低點即全清）
             if c_j < hard_stop:
                 exit_idx = j
-                exit_reason = "硬停損(破起漲低點)" if not half_exited else "餘倉停損(破起漲低點)"
+                exit_reason = "硬停損(破起漲低點)"
                 break
 
-            if not half_exited:
-                # ========================================================
-                # 第一階段（持有 100%）：觸發高檔爆量長上影 或 防微破之爆量支撐 -> 先賣 50% 鎖利
-                # ========================================================
-                stage1_trigger = False
-                stage1_reason = ""
-
-                # 停利 A：高檔爆量長上影
-                if (j - entry_idx) >= upper_shadow_min_hold_days and pd.notna(prev_vma5) and prev_vma5 > 0 and prev_c_j > 0:
-                    total_range = h_j - l_j
-                    amp_pct = (total_range / prev_c_j) * 100.0
-                    ushadow_ratio = ((h_j - max(o_j, c_j)) / total_range) if total_range > 0 else 0.0
-                    min_high_for_shadow = entry_open * (1.0 + upper_shadow_min_profit_pct / 100.0)
-                    if (
-                        (h_j >= min_high_for_shadow)
-                        and (v_j >= prev_vma5 * upper_shadow_vol_mult)
-                        and (amp_pct >= upper_shadow_min_amp_pct)
-                        and (ushadow_ratio >= upper_shadow_ratio_th)
-                    ):
-                        stage1_trigger = True
-                        stage1_reason = "半倉鎖利(高檔爆量長上影)"
-
-                # 停利 B：防微破洗盤之爆量關鍵支撐（連 2 日站不回 或 單日帶量黑K深破 > 2.5%）
-                if (not stage1_trigger) and (key_vol_support is not None):
-                    if c_j < key_vol_support:
-                        consec_below_support += 1
-                        deep_break = (c_j < key_vol_support * (1.0 - support_deep_break_pct / 100.0))
-                        heavy_black = (c_j < o_j) and pd.notna(prev_vma5) and prev_vma5 > 0 and (v_j >= prev_vma5)
-                        if consec_below_support >= support_confirm_days:
-                            stage1_trigger = True
-                            stage1_reason = f"半倉鎖利(連{support_confirm_days}日破爆量支撐{key_vol_support:.2f})"
-                        elif deep_break and heavy_black:
-                            stage1_trigger = True
-                            stage1_reason = f"半倉鎖利(帶量深破爆量支撐{key_vol_support:.2f})"
-                    else:
-                        consec_below_support = 0
-
-                if stage1_trigger:
-                    half_exited = True
-                    half_exit_price = c_j
-                    half_exit_date = dates[j].strftime("%Y-%m-%d")
-                    half_exit_reason = stage1_reason
-                    # 若當日已經跌破 20MA，同步起算連破天數
-                    if pd.notna(ma20_j) and c_j < ma20_j:
-                        consec_below_ma20 = 1
-                    else:
-                        consec_below_ma20 = 0
-                    continue
-
-                # 動態更新爆量關鍵支撐（須爆量 K 棒最低價 >= 進場價 * (1 + pivot_min_profit_pct%) 且 > 硬停損，只上移不下移）
-                if pd.notna(prev_vma5) and prev_vma5 > 0 and v_j >= prev_vma5 * pivot_vol_mult:
-                    min_support_price = max(hard_stop, entry_open * (1.0 + pivot_min_profit_pct / 100.0))
-                    if l_j >= min_support_price:
-                        if key_vol_support is None or l_j > key_vol_support:
-                            key_vol_support = l_j
-                            key_vol_support_date = dates[j].strftime("%Y-%m-%d")
-                            consec_below_support = 0
-
+            # 2. 波段移動停利（進場次日起，連續 ma20_confirm_days 日收盤跌破 20MA 全清）
+            if j > entry_idx and pd.notna(ma20_j) and c_j < ma20_j:
+                consec_below_ma20 += 1
+                if consec_below_ma20 >= ma20_confirm_days:
+                    exit_idx = j
+                    exit_reason = f"波段停利(連{ma20_confirm_days}日破20MA)"
+                    break
             else:
-                # ========================================================
-                # 第二階段（剩餘 50%）：沿 20MA（月線）抱整段波段，連 2 日收盤破 20MA 全清
-                # ========================================================
-                if pd.notna(ma20_j) and c_j < ma20_j:
-                    consec_below_ma20 += 1
-                    if consec_below_ma20 >= ma20_confirm_days:
-                        exit_idx = j
-                        exit_reason = f"餘倉全清(連{ma20_confirm_days}日破20MA)"
-                        break
-                else:
-                    consec_below_ma20 = 0
+                consec_below_ma20 = 0
 
         exit_price = float(closes[exit_idx])
-        if half_exited and half_exit_price is not None:
-            gross_1 = (half_exit_price / entry_open - 1.0) * 100.0
-            gross_2 = (exit_price / entry_open - 1.0) * 100.0
-            net_1 = ((half_exit_price / entry_open) * (1.0 - round_trip_cost) - 1.0) * 100.0
-            net_2 = ((exit_price / entry_open) * (1.0 - round_trip_cost) - 1.0) * 100.0
-            gross_ret = 0.5 * gross_1 + 0.5 * gross_2
-            net_ret = 0.5 * net_1 + 0.5 * net_2
-            if exit_reason == "到期平倉":
-                exit_reason = "餘倉全清(到期平倉)"
-        else:
-            gross_ret = (exit_price / entry_open - 1.0) * 100.0
-            net_ret = ((exit_price / entry_open) * (1.0 - round_trip_cost) - 1.0) * 100.0
-
+        gross_ret = (exit_price / entry_open - 1.0) * 100.0
+        net_ret = ((exit_price / entry_open) * (1.0 - round_trip_cost) - 1.0) * 100.0
         mfe_pct = (max_high_seen / entry_open - 1.0) * 100.0
         mae_pct = (min_low_seen / entry_open - 1.0) * 100.0
         hold_days = int(exit_idx - entry_idx + 1)
@@ -340,15 +267,10 @@ def simulate_stock_trades(
             "訊號年份": sig_dt.year,
             "訊號日期": sig_dt.strftime("%Y-%m-%d"),
             "進場日期": dates[entry_idx].strftime("%Y-%m-%d"),
-            "半倉出場日期": half_exit_date,
-            "半倉出場價": round(half_exit_price, 2) if half_exit_price is not None else np.nan,
-            "半倉出場原因": half_exit_reason,
             "出場日期": dates[exit_idx].strftime("%Y-%m-%d"),
             "持有天數": hold_days,
             "訊號收盤價": round(sig_close, 2),
             "硬停損價": round(hard_stop, 2),
-            "爆量關鍵支撐價": round(key_vol_support, 2) if key_vol_support is not None else np.nan,
-            "爆量支撐日期": key_vol_support_date,
             "進場開盤價": round(entry_open, 2),
             "出場收盤價": round(exit_price, 2),
             "毛報酬(%)": round(gross_ret, 2),
@@ -360,12 +282,12 @@ def simulate_stock_trades(
             "點火分數": ign_score,
             "K棒品質達標": "是" if ign_kbar_ok else "否",
             "點火標籤": ign_labels[i],
+            "過熱警示": oh_tags[i] if oh_tags[i] else "無",
             "均線極差(%)": round(float(spreads[i]), 2) if pd.notna(spreads[i]) else np.nan,
-            "突破量比(5MA)": round(float(vol_mults[i]), 2) if pd.notna(vol_mults[i]) else np.nan,
+            "突破量比(5MA)": round(vm_val, 2) if pd.notna(vm_val) else np.nan,
             "大盤環境": mkt_label
         })
 
-        # 全部平倉後才接受下一次訊號
         i = exit_idx + 1
 
     return trades
@@ -497,10 +419,12 @@ def run_backtest(args):
         target_map = core.BearMarketSafeHavenStrategy.filter_common_stocks(stock_dict)
 
     tickers = list(target_map.keys())
+    vol_cap_str = f"<={args.max_vol_mult:.1f}x" if args.max_vol_mult > 0 else "不限"
+    oh_str = "開啟(排除爆量>=4.5x或高點火>=2/3)" if args.exclude_overheat else "關閉"
     print(
         f"📌 預計檢測標的數：{len(tickers)} 檔 | 股價上限：{args.max_price if args.max_price > 0 else '不限'} | "
-        f"v4 分批停利：50%鎖利(高檔長上影 或 連{args.support_confirm_days}日破/帶量深破{args.support_deep_break:.1f}%爆量支撐) ＋ "
-        f"50%守20MA(連{args.ma20_confirm_days}日破) | 最長持有：{args.max_hold} 日"
+        f"量比上限：{vol_cap_str} | 過熱濾網：{oh_str} | "
+        f"出場：全倉守硬停損 ＋ 連{args.ma20_confirm_days}日破20MA全清 | 最長持有：{args.max_hold} 日"
     )
 
     twii_bull_map = fetch_twii_regime_map(dl_start, dl_end, session)
@@ -539,16 +463,9 @@ def run_backtest(args):
                         max_price=float(args.max_price),
                         max_hold_days=int(args.max_hold),
                         round_trip_cost=float(args.fee_pct),
-                        upper_shadow_vol_mult=float(args.upper_shadow_vol_mult),
-                        upper_shadow_ratio_th=float(args.upper_shadow_ratio),
-                        upper_shadow_min_amp_pct=float(args.upper_shadow_min_amp),
-                        upper_shadow_min_profit_pct=float(args.upper_shadow_min_profit),
-                        upper_shadow_min_hold_days=int(args.upper_shadow_min_hold),
-                        pivot_vol_mult=float(args.pivot_vol_mult),
-                        pivot_min_profit_pct=float(args.pivot_min_profit),
-                        support_confirm_days=int(args.support_confirm_days),
-                        support_deep_break_pct=float(args.support_deep_break),
-                        ma20_confirm_days=int(args.ma20_confirm_days)
+                        ma20_confirm_days=int(args.ma20_confirm_days),
+                        max_vol_mult=float(args.max_vol_mult),
+                        exclude_overheat=bool(args.exclude_overheat)
                     )
                     all_trades.extend(t_trades)
                 except Exception:
@@ -570,22 +487,15 @@ def run_backtest(args):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="均線壓縮一陽穿多線 (v11) 歷史回測驗證腳本 v4（分批鎖利＋20MA波段抱單制）")
+    parser = argparse.ArgumentParser(description="均線壓縮一陽穿多線 (v11) 歷史回測驗證腳本 v5（全倉抱20MA＋過熱濾網）")
     parser.add_argument("--start", type=str, default="2024-01-01", help="回測起始日 (YYYY-MM-DD)")
     parser.add_argument("--end", type=str, default="2025-12-31", help="回測結束日 (YYYY-MM-DD)")
     parser.add_argument("--tickers", type=str, default="", help="指定股票代號，逗號分隔（留空則掃描全市場普通股）")
     parser.add_argument("--max-price", type=float, default=150.0, help="訊號日收盤價上限（0 代表不限）")
-    parser.add_argument("--trail-ma", type=int, default=10, help="（相容舊版 Workflow 保留參數，v4 餘倉固定守 20MA）")
-    parser.add_argument("--upper-shadow-vol-mult", type=float, default=1.8, help="高檔爆量長上影：量比門檻（對前日 5MA，預設 1.8）")
-    parser.add_argument("--upper-shadow-ratio", type=float, default=0.40, help="高檔爆量長上影：上影線佔總振幅門檻（預設 0.40）")
-    parser.add_argument("--upper-shadow-min-amp", type=float, default=2.0, help="高檔爆量長上影：最低日振幅百分比（預設 2.0%）")
-    parser.add_argument("--upper-shadow-min-profit", type=float, default=15.0, help="高檔爆量長上影：盤中最低浮盈門檻百分比（預設 15.0%）")
-    parser.add_argument("--upper-shadow-min-hold", type=int, default=3, help="高檔爆量長上影：進場後最少持有交易日數（預設 3）")
-    parser.add_argument("--pivot-vol-mult", type=float, default=1.5, help="爆量關鍵支撐：爆量 K 棒量比門檻（對前日 5MA，預設 1.5）")
-    parser.add_argument("--pivot-min-profit", type=float, default=5.0, help="爆量關鍵支撐：爆量日最低價須高於進場價之百分比（預設 5.0%）")
-    parser.add_argument("--support-confirm-days", type=int, default=2, help="防微破洗盤：連續跌破爆量支撐確認天數（預設 2）")
-    parser.add_argument("--support-deep-break", type=float, default=2.5, help="防微破洗盤：單日帶量黑K深破支撐百分比（預設 2.5%）")
-    parser.add_argument("--ma20-confirm-days", type=int, default=2, help="餘倉波段停利：連續跌破 20MA 確認天數（預設 2）")
+    parser.add_argument("--trail-ma", type=int, default=20, help="（相容舊版 Workflow 保留參數，v5 全倉固定守 20MA）")
+    parser.add_argument("--ma20-confirm-days", type=int, default=2, help="波段停利：連續跌破 20MA 確認天數（預設 2）")
+    parser.add_argument("--max-vol-mult", type=float, default=4.0, help="進場濾網：突破量比(5MA) 上限（預設 4.0，0 代表不限）")
+    parser.add_argument("--exclude-overheat", action=argparse.BooleanOptionalAction, default=True, help="進場濾網：是否排除過熱警示標的（預設啟用，可用 --no-exclude-overheat 關閉）")
     parser.add_argument("--max-hold", type=int, default=60, help="單筆最長持有交易日數（預設 60）")
     parser.add_argument("--fee-pct", type=float, default=0.00585, help="單筆來回交易成本比例（預設 0.00585）")
     parser.add_argument("--chunk-size", type=int, default=40, help="每批下載標的數（預設 40）")
