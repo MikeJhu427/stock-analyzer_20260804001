@@ -1,7 +1,7 @@
 # 📈 台股量化與基本面雙軌分析平台
 **Taiwan Stock Quant & Fundamental Analysis Platform**
 
-基於 Python 與 Streamlit 開發的全方位台股技術面量化、總經波動率與外資資金流向監控、空頭避風港選股、獨立並行「均線極致壓縮後一陽穿多線」右側突破選股、威科夫吸籌（Wyckoff Accumulation）量化偵測、實體波段留倉量（Real Turnover Volume）籌碼判讀，以及機構級基本面分析系統。本系統採用「核心邏輯抽離（Single Source of Truth）」的三層模組化架構，維持高度鬆散耦合，確保全市場自動化排程掃描與 Web 互動介面邏輯保持 100% 同步。
+基於 Python 與 Streamlit 開發的全方位台股技術面量化、總經波動率與外資資金流向監控、空頭避風港選股、獨立並行「均線極致壓縮後一陽穿多線」右側突破選股（v11）、歷史回測驗證引擎、威科夫吸籌（Wyckoff Accumulation）量化偵測、實體波段留倉量（Real Turnover Volume）籌碼判讀，以及機構級基本面分析系統。本系統採用「核心邏輯抽離（Single Source of Truth）」的三層模組化架構，維持高度鬆散耦合，確保全市場自動化排程掃描、歷史回測驗證與 Web 互動介面邏輯保持 100% 同步。
 
 ---
 
@@ -10,63 +10,76 @@
 為維持全市場自動化掃描與 Web 互動邏輯同步，系統將所有領域計算模型統一抽離至核心庫與獨立策略模組，並以三層架構進行分工：
 
 ```text
-├── strategy_core.py                   # 核心運算庫：波動率體制監控、外資資金流向、方案B空頭避風港、威科夫吸籌偵測、實體波段留倉量分析、指標計算(含ATR14)、8大選股策略、財報診斷、幾何狀態機、三級備援爬蟲、雲端上傳
-├── ma_squeeze_strategy.py             # 獨立並行策略模組：均線極致壓縮後一陽穿多線（一票否決制，不混算既有 ALGO_REGISTRY 分數，含逐日診斷欄位）
-├── app.py                             # Streamlit 互動式視覺化分析平台（Web UI，共 7 大分頁）
-├── scan_task3.py                      # 全市場自動化批次掃描引擎（CLI / GitHub Actions / Cron，4 工作表 Excel、CSV 與方案 B CSV 輸出）
-├── params_config.json                 # 自訂策略參數設定檔（本機自動保存）
-├── foreign_fund_flow_history.xlsx     # 外資資金流向歷史紀錄（自動依日期去重附加）
-├── plan_b_safe_haven_YYYY-MM-DD.csv   # 方案 B 空頭避風港盤後選股報表（大盤閘門通過時產生，UTF-8-SIG 編碼）
-├── requirements.txt                   # 依賴套件清單
-└── README.md                          # 專案說明文件
+├── strategy_core.py                     # 核心運算庫：波動率體制監控、外資資金流向、方案B空頭避風港、威科夫吸籌偵測、實體波段留倉量分析、朱氏技術分析體系、指標計算(含ATR14)、8大選股策略、財報診斷、幾何狀態機、三級備援爬蟲、雲端上傳
+├── ma_squeeze_strategy.py               # 獨立並行策略模組 (v11)：均線極致壓縮後一陽穿多線（一票否決制、還原月KD近12月金叉、點火強度與K棒品質、30日回測存活與防出貨檢核）
+├── backtest_ma_squeeze.py               # 歷史回測驗證腳本：無未來函數逐日回測 v11 策略，輸出勝率、盈虧比、期望值、MDD 與逐筆明細 Excel 報表
+├── .github/workflows/
+│   └── backtest_ma_squeeze.yml          # GitHub Actions 手動觸發回測工作流程（workflow_dispatch + Artifact 報表下載）
+├── app.py                               # Streamlit 互動式視覺化分析平台（Web UI，共 7 大分頁）
+├── scan_task3.py                        # 全市場自動化批次掃描引擎（CLI / GitHub Actions / Cron，5 工作表 Excel、CSV 與方案 B CSV 輸出）
+├── params_config.json                   # 自訂策略參數設定檔（本機自動保存）
+├── foreign_fund_flow_history.xlsx       # 外資資金流向歷史紀錄（自動依日期去重附加）
+├── plan_b_safe_haven_YYYY-MM-DD.csv     # 方案 B 空頭避風港盤後選股報表（大盤閘門通過時產生，UTF-8-SIG 編碼）
+├── requirements.txt                     # 依賴套件清單
+└── README.md                            # 專案說明文件
 ```
 
 ### 1) `strategy_core.py`（核心領域層）
 集中維護以下能力：
-- **全域參數集中管理**（`DEFAULT_CONFIG`）：統一控管第一階段流動性門檻（`phase1_liquidity_min_vol_ma20_lots = 300` 張）、8 大策略門檻與威科夫吸籌參數字典（`wyckoff_params`）。
+- **全域參數集中管理**（`DEFAULT_CONFIG`）：統一控管第一階段流動性門檻（`phase1_liquidity_min_vol_ma20_lots = 300` 張）、8 大策略門檻、威科夫吸籌參數字典（`wyckoff_params`）與朱氏技術體系參數（`zhu_system_params`）。
 - **跨市場波動率體制與避險／反彈監控**（`CrossMarketVolatilityMonitor`，純 `yfinance` 資料源，相容海外機房部署）。
 - **外資實質資金流向監控**（`fetch_foreign_fund_flow`／`build_foreign_fund_flow_df`，串接證交所 `BFI82U` 與 `TWD=X` 匯率連動判讀）。
 - **空頭避風港強勢股引擎（方案 B）**（`BearMarketSafeHavenStrategy`，大盤雙波回測閘門、普通股過濾、`ThreadPoolExecutor` 多執行緒批次掃描與快取複用）。
 - **威科夫吸籌量化偵測模組**（`WyckoffAccumulationAnalyzer`／`WYCKOFF_COLUMNS`，獨立純運算函式，包含 14 日 ATR、TR 盤整區間界定、SC／努力與結果背離／Spring／SOS 事件偵測、嚴格順序 FSM 與破底重置、台股法人背離預留介面）。
 - **實體波段留倉量後置分析模組**（`RealTurnoverVolumeAnalyzer`，以 FinMind `TaiwanStockDayTrading` 為主、證交所 `TWTB4U` 與櫃買中心當沖統計為備援，僅針對篩選後入選標的附加 8 項實體量與資料日期同步欄位，不覆蓋既有表面成交量與選股邏輯）。
+- **朱氏技術分析實戰體系獨立模組**（`ZhuTechnicalSystemAnalyzer`／`ZHU_SYSTEM_COLUMNS`，涵蓋道氏結構、均線扣抵、1/2 中線打腳、三日不破、右側收盤過前高、大量變盤線、5MA 乖離與硬停損／移動停利參考）。
 - **技術指標與選股註冊中心**（KD、MACD、RSI、ATR14、多週期背離、大盤濾網 `MarketRegimeFilter`、老手實戰濾網 `ExpertTradingStrategy`，以及 `ALGO_REGISTRY`／`ScanEngine` 8 大策略）。
 - **財報三表交叉健檢 V5**（`FinancialAuditStrategy`，含合約負債防誤判引擎與金融股辨識）。
 - **幾何型態測距與量化型態狀態機**（`GeometricPatternStrategy`、`QuantPatternEngine`）。
 - **基礎設施**：三級備援爬蟲（`fetch_all_tw_stocks`）與 JSON + Base64 雲端上傳整合（`GoogleDriveUploader`）。
 
-### 2) `ma_squeeze_strategy.py`（獨立並行策略模組）
+### 2) `ma_squeeze_strategy.py`（獨立並行策略模組 v11）
 - 獨立實作 `MASqueezeBreakoutStrategy`（「零模糊、均線極致壓縮後一陽穿多線」右側突破策略），與 `strategy_core.py` 的 `ALGO_REGISTRY` 完全隔離、不混算分數。
 - 預設於 `scan_task3.py` 與 `app.py` 第一階段自動平行執行，嚴格採取一票否決制：
-  - **突破前均線與布林壓縮**：突破前 5 日均線極差 $\le 7.0\%$、前一日布林帶寬 $< 12.0\%$ 且低於近 60 日中位數。
-  - **防鋸齒濾網**：突破前 10 日 `20MA` 穿刺 $\le 2$ 次（內建 $\pm 0.5\%$ 貼線死區緩衝）、`KD` 交叉 $\le 2$ 次。
-  - **實心長紅突破**：實體 $\ge 3.5\%$、上影線 $\le 1.5\%$、收盤站上全部均線、支援經典穿線（開低至少 2 線）或貼線點火，且成交量 $> 1.8$ 倍前日 5 日均量並 $> 1{,}500$ 張。
-  - **雙指標低檔翻多共振**：`KD` 近 5 日低點平滑上升無高檔頂背離、`MACD` 前波具明顯綠柱修正且當日翻揚並以股價比例正規化防高價股誤殺。
-  - **還原月K KD 近 12 月金叉濾網（條件 5，當日與 30 日回測一致）**：逐日無未來函數計算還原月K `KD(9,3,3)`，要求近 12 個月內曾發生金叉（$K > D$ 且前月 $K \le D$），且金叉發生後至當日不可有死叉（維持 $K > D$）；不強迫月 K 與月 D 不能往下走。
+  - **條件 1（突破前均線與布林壓縮）**：突破前 5 日均線極差 $\le 7.0\%$、前一日布林帶寬 $< 12.0\%$ 且低於近 60 日中位數。
+  - **條件 2（防鋸齒濾網）**：突破前 10 日 `20MA` 穿刺 $\le 2$ 次（內建 $\pm 0.5\%$ 貼線死區緩衝）、`KD` 交叉 $\le 2$ 次。
+  - **條件 3（實心長紅突破與流動性金額）**：實體 $\ge 3.5\%$、上影線 $\le 1.5\%$、收盤站上全部均線、支援經典穿線（開低至少 2 線）或貼線點火，成交量 $> 1.8$ 倍前日 5 日均量、$> 1{,}500$ 張且**當日成交金額 $\ge 5{,}000$ 萬元**（以成交額取代股價門檻，保住低價熱門權值股並過濾低價冷門傳產）。
+  - **條件 4（雙指標低檔翻多共振）**：`KD` 近 5 日低點平滑上升無高檔頂背離、`MACD` 前波具明顯綠柱修正且當日翻揚並以股價比例正規化防高價股誤殺。
+  - **條件 5（還原月K KD 近 12 月金叉濾網，當日與 30 日回測一致）**：逐日無未來函數計算還原月K `KD(9,3,3)`，要求近 12 個月內曾發生金叉（$K > D$ 且前月 $K \le D$），且金叉發生後至當日不可有死叉（維持 $K > D$）；不強迫月 K 與月 D 不能往下走。
+- **獨立點火強度與 30 日回測存活濾網**：
+  - 獨立計算 `飆股點火強度(當日)`（強破布林上軌 $> 1.0\%$、創近 60 日新高、動能爆發 $K-D \ge 12$ 且 $\text{MACD\_Hist}/\text{Close} \ge 0.30\%$），並加入 K 棒品質確認（上影線 $<$ 振幅 $22\%$、上影線 $<$ 實體 $50\%$、實體 $>$ 振幅 $40\%$），未達標標示 `⚠️ 具點火失敗風險`。
+  - 30 日回測僅計入點火強度 $\ge 1/3$ 且 K 棒品質達標之紀錄，並對最近一次突破日 $t_0$ 執行**存活與防出貨檢核**（基準日收盤守住 $t_0$ 低點、站穩走揚 20MA、相對 $t_0$ 收盤漲跌幅介於 $-3\% \sim +15\%$，且 $t_0$ 隔日至基準日間無跌幅 $\ge 3.5\%$ 兼爆量 $> 5\text{MA} \times 1.5$ 之長黑出貨 K）。
 - 固定輸出 5 項報表欄位：`均線壓縮一陽穿多線`、`均線壓縮診斷`、`均線壓縮極差(%)`、`壓縮布林帶寬(%)`、`突破量比(5MA)`，並於 `演算法建議結果` 後方附加 `均線壓縮一陽穿多線回測滿足次數`、`飆股點火強度(當日)`、`均線壓縮飆股點火30日回測次數`。
 
-### 3) `app.py`（展示層 / Web UI）
+### 3) `backtest_ma_squeeze.py`（歷史回測驗證引擎）
+- 專為 `ma_squeeze_strategy.py` (v11) 設計的獨立歷史績效驗證腳本，全程採無未來函數（Point-in-Time）模擬，支援單檔指定測試與全市場上市櫃普通股批次驗證。
+- 自動往前多下載 2 年暖機日線以確保 `120MA` 與近 12 個月還原月 KD 準確收斂；訊號隔日（$t+1$）開盤買進並自動剔除一字漲停鎖死虛假交易，單筆扣除 $0.585\%$ 來回手續費與證交稅。
+- 產出雙工作表 Excel 報表（`總覽與分層績效`、`逐筆交易明細`），自動拆分整體總覽、點火分級、大盤多空濾網（`^TWII` vs. `20MA`）與年度績效。
+
+### 4) `app.py`（展示層 / Web UI）
 提供直覺式操作介面，包含：
 - **七大功能分頁**（以「🛡️ 跨市場波動率監控」為預設首頁，尾端獨立配置「🛡️ 空頭避風港 (方案B)」分頁）。
 - 即時圖表視覺化（近 3 個月 4 層波動率走勢圖、近 240 日個股 3 層解析圖）、大盤閘門即時看板與手動重整快取控制。
-- 全市場智慧掃描第一階段強制套用月均量 $> 300$ 張流動性濾網（指定個股測試模式可繞過），並預設獨立並行「均線壓縮一陽穿多線」策略；第二階段整合威科夫吸籌 5 項欄位與後置 8 項實體量欄位，支援 `.xlsx`（含數值格式與自動欄寬）與 `.csv`（`UTF-8-SIG`）雙格式下載、0 檔入選空表結構保留，以及 Google Drive 自動上傳。
+- 全市場智慧掃描第一階段強制套用月均量 $> 300$ 張流動性濾網（指定個股測試模式可繞過），並預設獨立並行「均線壓縮一陽穿多線」策略；第二階段整合威科夫吸籌 5 項欄位、朱氏體系 14 項欄位與後置 8 項實體量欄位，支援 `.xlsx`（含數值格式與自動欄寬）與 `.csv`（`UTF-8-SIG`）雙格式下載、0 檔入選空表結構保留，以及 Google Drive 自動上傳。
 - 自選股一鍵傳送至財報批次健檢、參數設定檔管理（`params_config.json`）、`@st.cache_data` 記憶體快取機制與 `importlib.reload` 模組熱重載。
 
-### 4) `scan_task3.py`（排程層 / CLI）
+### 5) `scan_task3.py`（排程層 / CLI）
 負責每日自動化盤後任務，執行管線包含：
 - **Step 0**：執行跨市場波動率體制與避險／反彈監控並輸出終端機日誌。
 - **Step 0.5**：執行外資實質資金流向監控，並與本地 `foreign_fund_flow_history.xlsx`（或既有掃描報表）依日期去重合併保留趨勢。
-- **Step 1（初篩、流動性過濾與獨立並行策略）**：全市場每 40 檔分批下載日線與 60 分 K，優先快取達標長度的上市櫃普通股日線供方案 B 複用，接著統一將成交量換算為「張」並執行**月均量（20 日均量）$> 300$ 張**前置流動性過濾，通過者同步執行 8 大策略與獨立並行之 `MASqueezeBreakoutStrategy`。
-- **Step 2（長天期深度複審與威科夫偵測）**：針對初篩標的下載 2 年長天期日線，計算年線回測評分、雙軌均線糾結、週 K／日 K 背離，並呼叫 `WyckoffAccumulationAnalyzer.evaluate()` 產出 5 項威科夫吸籌欄位。
+- **Step 0.6**：執行朱氏大盤道氏趨勢結構與大量變盤線獨立監控。
+- **Step 1（初篩、流動性過濾與獨立並行策略）**：全市場每 40 檔分批下載 2 年日線與 60 分 K，優先快取達標長度的上市櫃普通股日線供方案 B 複用，接著統一將成交量換算為「張」並執行**月均量（20 日均量）$> 300$ 張**前置流動性過濾，通過者同步執行 8 大策略與獨立並行之 `MASqueezeBreakoutStrategy`。
+- **Step 2（長天期深度複審、威科夫偵測與朱氏體系診斷）**：針對初篩標的下載 2 年長天期日線，計算年線回測評分、雙軌均線糾結、週 K／日 K 背離，並呼叫 `WyckoffAccumulationAnalyzer.evaluate()` 與 `ZhuTechnicalSystemAnalyzer.evaluate()`。
 - **Step 2.5**：僅針對 Step 2 最終入選的候選標的，批次抓取近 20 個交易日當沖資料，附加 8 項實體波段留倉量與日期同步狀態欄位。
 - **Step 3**：執行方案 B 空頭避風港大盤閘門檢核；若大盤通過條件 1 與條件 2，優先複用 Step 1 快取執行全市場普通股掃描並匯出本地 `plan_b_safe_haven_YYYY-MM-DD.csv`（即使主掃描為 0 檔仍會執行方案 B）。
-- **報表輸出（`export_scan_reports`）**：同步更新本地 `foreign_fund_flow_history.xlsx`，支援透過環境變數 `SCAN_EXPORT_FORMAT` 切換 `xlsx`（預設）、`csv` 或 `both`；透過 `openpyxl` 產生 **4 工作表 `.xlsx`**（Sheet 1：`全市場掃描結果` 含自動欄寬與均線壓縮／威科夫／實體量數值格式、Sheet 2：`波動率體制監控`、Sheet 3：`外資資金流向監控`、Sheet 4：`空頭避風港_方案B`）自動備份至 Google Drive。即使當日入選標的為 0 檔，仍保留完整原有欄位＋均線壓縮 5 項欄位＋威科夫 5 項欄位＋8 項實體量欄位的空表標頭結構。
+- **報表輸出（`export_scan_reports`）**：同步更新本地 `foreign_fund_flow_history.xlsx`，支援透過環境變數 `SCAN_EXPORT_FORMAT` 切換 `xlsx`（預設）、`csv` 或 `both`；透過 `openpyxl` 產生 **5 工作表 `.xlsx`**（Sheet 1：`全市場掃描結果`、Sheet 2：`波動率體制監控`、Sheet 3：`外資資金流向監控`、Sheet 4：`空頭避風港_方案B`、Sheet 5：`朱氏大盤趨勢與變盤線`）自動備份至 Google Drive。即使當日入選標的為 0 檔，仍保留完整欄位標頭結構。
 
 ---
 
 ## ✨ 核心特色與功能模組
 
 ### 🛡️ Tab 1: 跨市場波動率監控（含外資實質資金流向連動）
-專為 GitHub Actions 與 Streamlit Cloud 等海外機房 IP 設計，波動率監控全程採用純 `yfinance`（`auto_adjust=False, progress=False`，相容 MultiIndex 並統一轉換為台北時間 UTC+8），並整合外資匯率與現貨買賣超連動判讀與近 3 個月 4 層走勢圖。
+專為 GitHub Actions 與 Streamlit Cloud 等海外機房 IP 設計，波動率監控全程採用純 `yfinance`（`auto_adjust=False, progress=False`，相容 MultiIndex 並統一轉換為台北時間 UTC+8），並整合外資匯率與現貨買賣超連動判讀、朱氏大盤結構與近 3 個月 4 層走勢圖。
 
 - **跨市場波動率體制與四狀態訊號**：
   - 監控 `^VIX`、`^VXN`、`^VVIX` 與 `^TWII`（同步計算 20 日年化已實現波動率 `HV20` 與 `ATR14%` 作為台股本地波動替代指標，取代易遭封鎖之 VIXTWN）。
@@ -87,7 +100,7 @@
 ### 🚀 Tab 3: 全市場智慧掃描（Market Scanner + 均線壓縮獨立並行 + 威科夫吸籌 + 實體波段留倉量）
 全自動掃描台股上市櫃與 ETF 標的（亦支援「指定個股測試」），具備三級備援容錯機制，透過 `ALGO_REGISTRY` 支援 8 大策略引擎（底部翻轉、VCP、指標共振、量價雙背離、長下引突破、*回測走揚年線、低位長下引量縮突破、雙底正背離與右肩回測），並預設獨立並行 `ma_squeeze_strategy.py`。
 - **第一階段流動性前置過濾**：將 `yfinance` 股數統一除以 $1{,}000$ 換算為「張」，僅保留最新 20 日均量 $> 300$ 張之標的進入技術指標與策略評估，剔除低流動性冷門股並加速全市場掃描。
-- **第一階段獨立並行策略（均線極致壓縮後一陽穿多線）**：不混算既有策略分數，採一票否決制篩選壓縮起漲實心長紅標的，並附加 5 項欄位：`均線壓縮一陽穿多線`、`均線壓縮診斷`、`均線壓縮極差(%)`、`壓縮布林帶寬(%)`、`突破量比(5MA)`。
+- **第一階段獨立並行策略（均線極致壓縮後一陽穿多線 v11）**：不混算既有策略分數，採一票否決制篩選壓縮起漲實心長紅標的，並附加 5 項診斷欄位與 3 項前置點火／30 日回測欄位。
 - **第二階段威科夫吸籌（Wyckoff Accumulation）量化偵測**：針對通過初篩之標的，以 2 年期長天期日線執行 14 日 ATR 標準化、TR 支撐／壓力界定與嚴格順序有限狀態機（`DOWNTREND` $\rightarrow$ `SC_DETECTED` $\rightarrow$ `TR_FORMED` $\rightarrow$ `SPRING_TRIGGERED` $\rightarrow$ `SOS_CONFIRMED`，含破底連續 3 日重置），附加 5 項欄位：
   - `威科夫狀態`、`威科夫TR支撐價`、`威科夫TR壓力價`、`威科夫最近事件`、`威科夫事件日期`。
 - 提供兩階段掃描、選配 **60 分 K 雙底／右肩掃描**（Web 端預設關閉以維持互動速度，排程端 `scan_task3.py` 預設開啟）、長短天期雙軌均線糾結判定、近 30 日觸發統計、指定日期時光機回測與大盤環境濾網。
@@ -174,6 +187,25 @@ python scan_task3.py
 export SCAN_EXPORT_FORMAT="xlsx"   # 支援 xlsx / csv / both
 ```
 
+### 3) 執行歷史回測驗證（`backtest_ma_squeeze.py`）
+
+#### 本機 CLI 執行
+```bash
+# 1. 快速驗證指定個股
+python backtest_ma_squeeze.py --tickers 6147,6909,2344,3029 --start 2024-01-01 --end 2026-04-30
+
+# 2. 全市場普通股 2024~2025 完整回測（預設 150 元以下、破 10MA 停利、最長持有 60 日）
+python backtest_ma_squeeze.py --start 2024-01-01 --end 2025-12-31 --max-price 150 --trail-ma 10
+
+# 3. 改測 5MA 移動停利與不限股價
+python backtest_ma_squeeze.py --start 2024-01-01 --end 2025-12-31 --max-price 0 --trail-ma 5 --output bt_5ma.xlsx
+```
+
+#### GitHub Actions 手動觸發執行
+1. 將 `backtest_ma_squeeze.py` 置於專案根目錄，並新增 `.github/workflows/backtest_ma_squeeze.yml`（設定 `workflow_dispatch` 輸入參數 `start`、`end`、`tickers`、`max_price`、`trail_ma`、`max_hold`，並透過 `actions/upload-artifact@v4` 上傳報表）。
+2. 進入 GitHub 儲存庫上方的 **Actions** 分頁，點選 **回測驗證 - 均線壓縮一陽穿多線 (v11)** $\rightarrow$ **Run workflow**。
+3. 執行完畢後，於該次執行紀錄最下方的 **Artifacts** 區塊即可下載 `backtest_ma_squeeze_report.xlsx`（含 `總覽與分層績效` 與 `逐筆交易明細` 雙工作表）。
+
 ---
 
 ## 🔒 雲端自動備份設定（選填）
@@ -196,20 +228,6 @@ export GAS_WEBHOOK_URL="https://script.google.com/macros/s/你的GAS發佈ID/exe
 export GAS_SECRET_TOKEN="你的自訂安全性Token"
 ```
 
----
-
-## 📌 總結
-
-本平台整合了：
-- 跨市場波動率體制與避險／反彈監控（純 `yfinance`、無封鎖風險）
-- 外資實質資金流向監控（證交所 `BFI82U` 現貨買賣超連動 `USD/TWD` 匯率與本地歷史追蹤）
-- 空頭避風港強勢股盤後掃描器（方案 B：大盤雙波回測閘門 + 季線抗跌與 RS 強勢篩選）
-- 第一階段月均量 $> 300$ 張流動性濾網、技術面 8 大策略量化掃描（含 60 分 K 雙底、雙軌均線糾結與多級別背離），以及獨立並行之「均線極致壓縮後一陽穿多線」策略（`ma_squeeze_strategy.py`）
-- 第二階段威科夫吸籌（Wyckoff Accumulation）嚴格順序狀態機（TR 支撐／壓力、SC／努力結果背離／Spring／SOS 與破底重置）
-- 入選標的實體波段留倉量後置分析（當沖率、實體 20 日均量、實體量比與日期同步檢核）
-- 財報三表交叉診斷與合約負債防誤判引擎
-- 幾何滿足點測距與量化型態狀態機
-- 四工作表自動化排程、`.xlsx`／`.csv` 雙格式匯出（含空表結構保留）與 JSON + Base64 雲端無損備份
 ---
 
 ## 📐 朱氏技術分析實戰體系獨立模組（`ZhuTechnicalSystemAnalyzer`）
@@ -242,6 +260,22 @@ export GAS_SECRET_TOKEN="你的自訂安全性Token"
   2. **突破近 60 日新高**：收盤價 $\ge$ 過去 60 個交易日最高價（吃掉前高套牢）。
   3. **動能爆發力**：KD 開口 $(K - D) \ge 12.0$ 且 $\text{MACD\_Hist} / \text{Close} \times 100\% \ge 0.30\%$。
 * **點火 K 棒品質確認**：除上述 3 項特徵外，點火確認須同時滿足**上影線 $<$ 整體振幅 $22\%$**（$(H - \max(O, C)) / (H - L) < 0.22$）、**上影線長度 $<$ 實體長度 $50\%$**（$(H - \max(O, C)) < 0.50 \times |C - O|$）且**實體 $>$ 整體振幅 $40\%$**（$|C - O| / (H - L) > 0.40$）；若未滿足則標示為 `⚠️ 具點火失敗風險`，且不計入 30 日點火全中回測次數。
-* **30 日回測統計**：`MASqueezeBreakoutStrategy.count_ignition_lookback_passes(df, base_offset, lookback_days=30)` 統計不含基準日當天、往前 30 個交易日內同時滿足「均線壓縮一陽穿多線」、「3 項飆股點火全中」且「K 棒品質確認通過」的總次數。
+* **30 日回測統計**：`MASqueezeBreakoutStrategy.count_ignition_lookback_passes(df, base_offset, lookback_days=30)` 統計不含基準日當天、往前 30 個交易日內同時滿足「均線壓縮一陽穿多線」、「3 項飆股點火全中」且「K 棒品質確認通過」的總次數，並同步套用存活與防出貨檢核。
 
 * **條件 5（還原月K KD 近 12 月金叉硬性濾網，當日與 30 日回測一致）**：`MASqueezeBreakoutStrategy.evaluate()` 逐日以無未來函數方式計算還原月K之 `KD(9,3,3)`（僅取過去已完成月份＋當月截至當日之累積高低與收盤價），嚴格要求：(1) 近 12 個月內曾發生金叉（`K > D` 且前月 `K <= D`）；(2) 金叉發生後至當日不可出現死叉（每個後續月份至當日皆維持 `K > D`）；不強迫月 K 與月 D 不能往下走。未滿足則直接判定不通過（`MA_Squeeze_Pass = False`、`MA_Squeeze_Ignition_Pass = False`），30 日回測計數亦完全套用相同邏輯。
+
+---
+
+## 📌 總結
+
+本平台整合了：
+- 跨市場波動率體制與避險／反彈監控（純 `yfinance`、無封鎖風險）
+- 外資實質資金流向監控（證交所 `BFI82U` 現貨買賣超連動 `USD/TWD` 匯率與本地歷史追蹤）
+- 空頭避風港強勢股盤後掃描器（方案 B：大盤雙波回測閘門 + 季線抗跌與 RS 強勢篩選）
+- 第一階段月均量 $> 300$ 張流動性濾網、技術面 8 大策略量化掃描（含 60 分 K 雙底、雙軌均線糾結與多級別背離），以及獨立並行之「均線極致壓縮後一陽穿多線」策略（`ma_squeeze_strategy.py` v11）
+- 無未來函數歷史回測驗證腳本（`backtest_ma_squeeze.py`）與 GitHub Actions 手動觸發驗證流程
+- 第二階段威科夫吸籌（Wyckoff Accumulation）嚴格順序狀態機與朱氏技術分析實戰體系獨立診斷
+- 入選標的實體波段留倉量後置分析（當沖率、實體 20 日均量、實體量比與日期同步檢核）
+- 財報三表交叉診斷與合約負債防誤判引擎
+- 幾何滿足點測距與量化型態狀態機
+- 五工作表自動化排程、`.xlsx`／`.csv` 雙格式匯出（含空表結構保留）與 JSON + Base64 雲端無損備份
