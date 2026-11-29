@@ -1,0 +1,81 @@
+name: Run MA Squeeze All-Combos Single XLSX Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "回測起始日 (YYYY-MM-DD)"
+        required: true
+        default: "2024-01-01"
+      end_date:
+        description: "回測結束日 (YYYY-MM-DD)"
+        required: true
+        default: "2026-08-31"
+      tickers:
+        description: "指定股票代號逗號分隔（留空則掃描全市場普通股）"
+        required: false
+        default: ""
+      max_price:
+        description: "訊號日收盤價上限（0 代表不限）"
+        required: true
+        default: "150"
+      grid_overheat:
+        description: "過熱濾網測試範圍 (both / on / off)"
+        required: true
+        default: "both"
+      grid_vol_mults:
+        description: "突破量比上限清單 (例如 4.0,0)"
+        required: true
+        default: "4.0,0"
+      grid_bull:
+        description: "大盤多頭濾網測試範圍 (both / on / off)"
+        required: true
+        default: "both"
+      grid_be_triggers:
+        description: "保本觸發浮盈(%)清單 (例如 0,6.0,8.0)"
+        required: true
+        default: "0,6.0,8.0"
+      grid_be_modes:
+        description: "保本判定方式清單 (intraday,close)"
+        required: true
+        default: "intraday,close"
+
+jobs:
+  backtest-all-combos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy yfinance openpyxl beautifulsoup4 lxml requests pyyaml
+
+      - name: Run all combinations into single multi-sheet XLSX
+        run: |
+          python backtest_ma_squeeze_grid.py \
+            --start "${{ github.event.inputs.start_date }}" \
+            --end "${{ github.event.inputs.end_date }}" \
+            --tickers "${{ github.event.inputs.tickers }}" \
+            --max-price "${{ github.event.inputs.max_price }}" \
+            --grid-overheat "${{ github.event.inputs.grid_overheat }}" \
+            --grid-vol-mults "${{ github.event.inputs.grid_vol_mults }}" \
+            --grid-bull "${{ github.event.inputs.grid_bull }}" \
+            --grid-be-triggers "${{ github.event.inputs.grid_be_triggers }}" \
+            --grid-be-modes "${{ github.event.inputs.grid_be_modes }}" \
+            --output "backtest_ma_squeeze_all_combos.xlsx"
+
+      - name: Upload single multi-sheet XLSX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ma-squeeze-all-combos-${{ github.event.inputs.start_date }}-to-${{ github.event.inputs.end_date }}
+          path: backtest_ma_squeeze_all_combos.xlsx
+          if-no-files-found: error
