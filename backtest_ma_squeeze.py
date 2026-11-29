@@ -124,7 +124,8 @@ def simulate_stock_trades(
     round_trip_cost: float = 0.00585,
     ma20_confirm_days: int = 2,
     max_vol_mult: float = 4.0,
-    exclude_overheat: bool = True
+    exclude_overheat: bool = True,
+    breakeven_trigger_pct: float = 6.0
 ) -> List[Dict]:
     """
     針對單一標的執行逐日無未來函數回測模擬（v5 全倉守硬停損＋連2日破20MA抱滿波段）。
@@ -208,6 +209,8 @@ def simulate_stock_trades(
             continue
 
         hard_stop = float(lows[i])
+        breakeven_price = entry_open * (1.0 + max(0.0, float(round_trip_cost)) + 0.0002)
+        breakeven_active = False
         consec_below_ma20 = 0
         exit_idx = min(n - 1, entry_idx + max_hold_days)
         exit_reason = "到期平倉"
@@ -226,7 +229,16 @@ def simulate_stock_trades(
             if l_j < min_low_seen:
                 min_low_seen = l_j
 
-            # 1. 硬停損優先（收盤跌破訊號日最低點即全清）
+            # 浮盈達標後啟動保本停損（上移至覆蓋交易成本之保本價，不影響後續大波段）
+            if breakeven_trigger_pct > 0 and ((max_high_seen / entry_open - 1.0) * 100.0) >= breakeven_trigger_pct:
+                breakeven_active = True
+
+            # 1. 保本停損或硬停損優先（收盤跌破防線即全清）
+            if breakeven_active and c_j < breakeven_price:
+                exit_idx = j
+                exit_reason = f"保本停損(曾達+{breakeven_trigger_pct:.1f}%)"
+                break
+
             if c_j < hard_stop:
                 exit_idx = j
                 exit_reason = "硬停損(破起漲低點)"
@@ -465,7 +477,8 @@ def run_backtest(args):
                         round_trip_cost=float(args.fee_pct),
                         ma20_confirm_days=int(args.ma20_confirm_days),
                         max_vol_mult=float(args.max_vol_mult),
-                        exclude_overheat=bool(args.exclude_overheat)
+                        exclude_overheat=bool(args.exclude_overheat),
+                        breakeven_trigger_pct=float(args.breakeven_trigger)
                     )
                     all_trades.extend(t_trades)
                 except Exception:
@@ -495,6 +508,7 @@ def parse_args():
     parser.add_argument("--trail-ma", type=int, default=20, help="（相容舊版 Workflow 保留參數，v5 全倉固定守 20MA）")
     parser.add_argument("--ma20-confirm-days", type=int, default=2, help="波段停利：連續跌破 20MA 確認天數（預設 2）")
     parser.add_argument("--max-vol-mult", type=float, default=4.0, help="進場濾網：突破量比(5MA) 上限（預設 4.0，0 代表不限）")
+    parser.add_argument("--breakeven-trigger", type=float, default=6.0, help="保本停損觸發浮盈百分比（預設 6.0，0 代表關閉）")
     parser.add_argument("--exclude-overheat", action=argparse.BooleanOptionalAction, default=True, help="進場濾網：是否排除過熱警示標的（預設啟用，可用 --no-exclude-overheat 關閉）")
     parser.add_argument("--max-hold", type=int, default=60, help="單筆最長持有交易日數（預設 60）")
     parser.add_argument("--fee-pct", type=float, default=0.00585, help="單筆來回交易成本比例（預設 0.00585）")
