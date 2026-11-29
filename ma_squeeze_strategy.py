@@ -60,10 +60,10 @@ MA_SQUEEZE_DEFAULT_PARAMS = {
     "monthly_kd_m2": 3,
     "monthly_kd_gc_lookback_months": 12,
     "monthly_kd_flat_tol": 1e-6,
-    "lookback_min_ignition_score": 1,
+    "lookback_min_ignition_score": 0,
     "lookback_min_ret_pct": -3.0,
     "lookback_max_ret_pct": 15.0,
-    "lookback_dump_drop_pct": -3.5,
+    "lookback_dump_drop_pct": -5.0,
     "lookback_dump_vol_mult5": 1.5,
     "overheat_vol_mult_5ma": 4.5,
     "overheat_high_ignition_score": 2
@@ -755,7 +755,7 @@ class MASqueezeBreakoutStrategy:
         1. 守住起漲防線：基準日收盤 >= 突破日 t0_pos 之最低價。
         2. 月線趨勢向上：基準日收盤 >= 20MA 且 20MA 走平或上揚。
         3. 漲幅未失控：基準日收盤相對突破日收盤介於 -3.0% ~ +15.0%。
-        4. 突破後無帶量長黑出貨：(t0_pos+1 ~ end_pos) 不可出現單日跌幅 >= 3.5%（且收黑）
+        4. 突破後無帶量長黑出貨：(t0_pos+1 ~ end_pos) 不可出現單日跌幅 >= 5.0%（且收黑）
            同時成交量 > 前一日 5 日均量 * 1.5 倍之出貨 K 棒。
         """
         req = ("Open", "Low", "Close")
@@ -827,7 +827,7 @@ class MASqueezeBreakoutStrategy:
     ) -> int:
         """
         統計基準日（不含基準日當天）往前 lookback_days 個交易日內，
-        符合「均線壓縮一陽穿多線」且「點火強度 >= 1/3（無失敗風險）」之有效突破次數；
+        符合「均線壓縮一陽穿多線」且「點火強度 >= 0/3（無失敗風險）」之有效突破次數；
         同時對最近一次突破日執行「突破存活檢核」與「無帶量長黑出貨」檢核，若已失效則歸零。
         """
         if df is None or df.empty:
