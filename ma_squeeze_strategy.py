@@ -64,7 +64,9 @@ MA_SQUEEZE_DEFAULT_PARAMS = {
     "lookback_min_ret_pct": -3.0,
     "lookback_max_ret_pct": 15.0,
     "lookback_dump_drop_pct": -3.5,
-    "lookback_dump_vol_mult5": 1.5
+    "lookback_dump_vol_mult5": 1.5,
+    "overheat_vol_mult_5ma": 4.5,
+    "overheat_high_ignition_score": 2
 }
 
 
@@ -296,7 +298,9 @@ class MASqueezeBreakoutStrategy:
                 "MA_Squeeze_Ignition_KBar_OK",
                 "MA_Squeeze_Ignition_Pass",
                 "MA_Squeeze_Ignition_Label",
-                "MA_Squeeze_Lookback_Valid"
+                "MA_Squeeze_Lookback_Valid",
+                "MA_SQUEEZE_Overheat_Flag" if False else "MA_Squeeze_Overheat_Flag",
+                "MA_Squeeze_Overheat_Tags"
             ])
 
         res = pd.DataFrame(index=df.index)
@@ -310,6 +314,8 @@ class MASqueezeBreakoutStrategy:
         res["MA_Squeeze_Ignition_Pass"] = False
         res["MA_Squeeze_Ignition_Label"] = "0/3(無)"
         res["MA_Squeeze_Lookback_Valid"] = False
+        res["MA_Squeeze_Overheat_Flag"] = False
+        res["MA_Squeeze_Overheat_Tags"] = ""
 
         if len(df) < 66:
             return res
@@ -372,6 +378,9 @@ class MASqueezeBreakoutStrategy:
         min_vol_lots = float(cfg["min_vol_lots"])
         min_turnover_twd = float(cfg["min_turnover_twd"])
         lb_min_ign_score = int(cfg["lookback_min_ignition_score"])
+        overheat_vol_mult = cfg.get("overheat_vol_mult_5ma", 4.5)
+        overheat_vol_mult = float(overheat_vol_mult) if overheat_vol_mult is not None else None
+        overheat_ign_score = int(cfg.get("overheat_high_ignition_score", 2))
 
         kd_low_lb = int(cfg["kd_low_lookback"])
         kd_div_lb = int(cfg["kd_div_lookback"])
@@ -402,10 +411,13 @@ class MASqueezeBreakoutStrategy:
         ign_pass_arr = np.zeros(len(work), dtype=bool)
         ign_label_arr = np.full(len(work), "0/3(無)", dtype=object)
         lb_valid_arr = np.zeros(len(work), dtype=bool)
+        overheat_flag_arr = np.zeros(len(work), dtype=bool)
+        overheat_tags_arr = np.full(len(work), "", dtype=object)
 
         start_idx = max(60 + sq_win, chop_win + 1, macd_prior_lb + 1, kd_div_lb + 1)
 
         for i in range(start_idx, len(work)):
+            oh_reasons = []
             o_i = opens[i]
             h_i = highs[i]
             l_i = lows[i]
@@ -476,6 +488,19 @@ class MASqueezeBreakoutStrategy:
                     ign_label_arr[i] = f"⚠️ 具點火失敗風險(1/3:{'+'.join(ign_hits)})"
             else:
                 ign_label_arr[i] = "0/3(無)"
+
+            oh_reasons = []
+            if pd.notna(v_ma5_prev) and v_ma5_prev > 0 and pd.notna(v_i):
+                _vm = float(v_i / v_ma5_prev)
+                if overheat_vol_mult is not None and overheat_vol_mult > 0 and _vm >= overheat_vol_mult:
+                    oh_reasons.append(f"爆量過熱{_vm:.1f}x")
+            if ign_cnt >= overheat_ign_score:
+                oh_reasons.append(f"高點火{ign_cnt}/3")
+
+            if len(oh_reasons) > 0:
+                overheat_flag_arr[i] = True
+                overheat_tags_arr[i] = "⚠️" + "+".join(oh_reasons)
+                ign_label_arr[i] = f"{ign_label_arr[i]} [{overheat_tags_arr[i]}]"
 
             # 突破前 5 個交易日（i-5 ~ i-1）檢核均線是否具備完整 120MA
             pre_start = i - sq_win
@@ -699,6 +724,8 @@ class MASqueezeBreakoutStrategy:
         res["MA_Squeeze_Ignition_Pass"] = ign_pass_arr
         res["MA_Squeeze_Ignition_Label"] = ign_label_arr
         res["MA_Squeeze_Lookback_Valid"] = lb_valid_arr
+        res["MA_Squeeze_Overheat_Flag"] = overheat_flag_arr
+        res["MA_Squeeze_Overheat_Tags"] = overheat_tags_arr
         return res
 
     @staticmethod
