@@ -241,6 +241,7 @@ export GAS_SECRET_TOKEN="你的自訂安全性Token"
   1. **強破布林上軌**：收盤價 $> \text{BB\_Upper} \times 1.015$（強破上軌逾 $1.5\%$）且上影線 $\le 1.0\%$。
   2. **突破近 60 日新高**：收盤價 $\ge$ 過去 60 個交易日最高價（吃掉前高套牢）。
   3. **動能爆發力**：KD 開口 $(K - D) \ge 12.0$ 且 $\text{MACD\_Hist} / \text{Close} \times 100\% \ge 0.30\%$。
-* **30 日回測統計**：`MASqueezeBreakoutStrategy.count_ignition_lookback_passes(df, base_offset, lookback_days=30)` 統計不含基準日當天、往前 30 個交易日內同時滿足「均線壓縮一陽穿多線」且「3 項飆股點火全中」的總次數。
+* **點火 K 棒品質確認**：除上述 3 項特徵外，點火確認須同時滿足**上影線 $<$ 整體振幅 $15\%$**（$(H - \max(O, C)) / (H - L) < 0.15$）且**實體 $>$ 整體振幅 $40\%$**（$|C - O| / (H - L) > 0.40$）；若未滿足則標示為 `⚠️ 具點火失敗風險`，且不計入 30 日點火全中回測次數。
+* **30 日回測統計**：`MASqueezeBreakoutStrategy.count_ignition_lookback_passes(df, base_offset, lookback_days=30)` 統計不含基準日當天、往前 30 個交易日內同時滿足「均線壓縮一陽穿多線」、「3 項飆股點火全中」且「K 棒品質確認通過」的總次數。
 
 * **條件 5（還原月K KD 近 12 月金叉硬性濾網，當日與 30 日回測一致）**：`MASqueezeBreakoutStrategy.evaluate()` 逐日以無未來函數方式計算還原月K之 `KD(9,3,3)`（僅取過去已完成月份＋當月截至當日之累積高低與收盤價），嚴格要求：(1) 近 12 個月內曾發生金叉（`K > D` 且前月 `K <= D`）；(2) 金叉發生後至當日不可出現死叉（每個後續月份至當日皆維持 `K > D`）；不強迫月 K 與月 D 不能往下走。未滿足則直接判定不通過（`MA_Squeeze_Pass = False`、`MA_Squeeze_Ignition_Pass = False`），30 日回測計數亦完全套用相同邏輯。

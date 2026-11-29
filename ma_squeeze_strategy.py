@@ -51,6 +51,8 @@ MA_SQUEEZE_DEFAULT_PARAMS = {
     "ignition_high_lookback": 60,
     "ignition_min_kd_spread": 12.0,
     "ignition_min_macd_hist_pct": 0.30,
+    "ignition_max_upper_shadow_range_ratio": 0.15,
+    "ignition_min_body_range_ratio": 0.40,
     "monthly_kd_n": 9,
     "monthly_kd_m1": 3,
     "monthly_kd_m2": 3,
@@ -311,6 +313,7 @@ class MASqueezeBreakoutStrategy:
 
         opens = work["Open"].astype(float).values
         highs = work["High"].astype(float).values
+        lows = work["Low"].astype(float).values
         closes = work["Close"].astype(float).values
         vols = work["Volume_Lots"].astype(float).values
         vol_ma5 = work["SQ_Vol_MA5"].astype(float).values
@@ -372,6 +375,8 @@ class MASqueezeBreakoutStrategy:
         ign_high_lb = int(cfg["ignition_high_lookback"])
         ign_min_kd_spread = float(cfg["ignition_min_kd_spread"])
         ign_min_macd_pct = float(cfg["ignition_min_macd_hist_pct"])
+        ign_max_ushadow_range = float(cfg["ignition_max_upper_shadow_range_ratio"])
+        ign_min_body_range = float(cfg["ignition_min_body_range_ratio"])
 
         pass_arr = np.zeros(len(work), dtype=bool)
         diag_arr = np.full(len(work), "樣本不足", dtype=object)
@@ -379,6 +384,7 @@ class MASqueezeBreakoutStrategy:
         bbw_arr = np.full(len(work), np.nan, dtype=float)
         vol_mult_arr = np.full(len(work), np.nan, dtype=float)
         ign_score_arr = np.zeros(len(work), dtype=int)
+        ign_kbar_ok_arr = np.zeros(len(work), dtype=bool)
         ign_pass_arr = np.zeros(len(work), dtype=bool)
         ign_label_arr = np.full(len(work), "0/3(無)", dtype=object)
 
@@ -387,6 +393,7 @@ class MASqueezeBreakoutStrategy:
         for i in range(start_idx, len(work)):
             o_i = opens[i]
             h_i = highs[i]
+            l_i = lows[i]
             c_i = closes[i]
             v_i = vols[i]
             prev_c = closes[i - 1]
@@ -419,14 +426,33 @@ class MASqueezeBreakoutStrategy:
                 if kd_spread_i >= ign_min_kd_spread and macd_pct_i >= ign_min_macd_pct:
                     ign_hits.append("動能爆發")
 
+            # 點火確認 K 棒品質：上影線 < 整體振幅 15% 且 實體 > 整體振幅 40%
+            total_range_i = h_i - l_i if pd.notna(l_i) else 0.0
+            if total_range_i > 0:
+                ushadow_range_ratio = (h_i - max(o_i, c_i)) / total_range_i
+                body_range_ratio = abs(c_i - o_i) / total_range_i
+                kbar_ign_ok = (ushadow_range_ratio < ign_max_ushadow_range) and (body_range_ratio > ign_min_body_range)
+            else:
+                kbar_ign_ok = False
+
+            ign_kbar_ok_arr[i] = kbar_ign_ok
             ign_cnt = len(ign_hits)
             ign_score_arr[i] = ign_cnt
             if ign_cnt == 3:
-                ign_label_arr[i] = f"🔥 3/3全中({'+'.join(ign_hits)})"
+                if kbar_ign_ok:
+                    ign_label_arr[i] = f"🔥 3/3全中({'+'.join(ign_hits)})"
+                else:
+                    ign_label_arr[i] = f"⚠️ 具點火失敗風險(3/3但K棒未達標)"
             elif ign_cnt == 2:
-                ign_label_arr[i] = f"⚡ 2/3({'+'.join(ign_hits)})"
+                if kbar_ign_ok:
+                    ign_label_arr[i] = f"⚡ 2/3({'+'.join(ign_hits)})"
+                else:
+                    ign_label_arr[i] = f"⚠️ 具點火失敗風險(2/3:{'+'.join(ign_hits)})"
             elif ign_cnt == 1:
-                ign_label_arr[i] = f"1/3({'+'.join(ign_hits)})"
+                if kbar_ign_ok:
+                    ign_label_arr[i] = f"1/3({'+'.join(ign_hits)})"
+                else:
+                    ign_label_arr[i] = f"⚠️ 具點火失敗風險(1/3:{'+'.join(ign_hits)})"
             else:
                 ign_label_arr[i] = "0/3(無)"
 
@@ -632,7 +658,7 @@ class MASqueezeBreakoutStrategy:
 
             pass_arr[i] = True
             diag_arr[i] = "✅ 全部通過"
-            if ign_score_arr[i] == 3:
+            if ign_score_arr[i] == 3 and ign_kbar_ok_arr[i]:
                 ign_pass_arr[i] = True
 
         res["MA_Squeeze_Pass"] = pass_arr
