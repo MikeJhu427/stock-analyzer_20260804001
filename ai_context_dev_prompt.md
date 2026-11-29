@@ -22,9 +22,9 @@
    - 獨立封裝 `MASqueezeBreakoutStrategy`（「均線壓縮一陽穿多線」一票否決制右側突破策略），與 `strategy_core.py` 的 `ALGO_REGISTRY` 完全隔離、不混算既有分數。
    - 內含五大硬性條件（均線與布林壓縮、防鋸齒濾網、實心長紅＋成交額 $\ge 5{,}000$ 萬元、KD/MACD 低檔翻多共振、還原月K KD 近 12 個月無未來函數金叉無死叉）、飆股點火強度與 K 棒品質確認（上影 $< 22\%$ 振幅、上影 $< 50\%$ 實體、實體 $> 40\%$ 振幅），以及 30 日回測存活與防帶量長黑出貨檢核。
 
-3. **`backtest_ma_squeeze.py` (歷史回測驗證腳本)**
-   - 專為 `ma_squeeze_strategy.py` (v11) 打造的獨立無未來函數歷史回測驗證 CLI 腳本（搭配 `.github/workflows/backtest_ma_squeeze.yml` 支援 GitHub Actions 手動觸發與 Artifact 報表下載）。
-   - 嚴格呼叫 `MASqueezeBreakoutStrategy.evaluate()`，模擬訊號隔日開盤買進（排除一字漲停）、跌破起漲低點硬停損、破 10MA/5MA 移動停利與 $0.585\%$ 摩擦成本，輸出 `總覽與分層績效` 與 `逐筆交易明細` 雙工作表 Excel。
+3. **`backtest_ma_squeeze.py` (歷史回測驗證腳本 v4)**
+   - 專為 `ma_squeeze_strategy.py` (v11) 打造的獨立無未來函數歷史回測驗證 CLI 腳本（搭配 `.github/workflows/backtest_ma_squeeze.yml` 支援 GitHub Actions 手動觸發與 Artifact 報表下載，向下相容 `--trail-ma`）。
+   - 嚴格呼叫 `MASqueezeBreakoutStrategy.evaluate()`，模擬訊號隔日開盤買進（排除一字漲停）、跌破起漲低點 100% 硬停損、第一段 50% 鎖利（高檔爆量長上影：滿 3 日＋浮盈 $\ge 15\%$＋量 $\ge 1.8\times 5\text{MA}$＋上影 $\ge 40\%$；或防微破之鎖利爆量支撐：低點 $\ge$ 進場 $+5\%$＋連 2 日破或帶量黑 K 深破 $> 2.5\%$）、第二段餘倉 50% 守 20MA（連 2 日收盤破全清），各段扣除 $0.585\%$ 摩擦成本並輸出 `總覽與分層績效` 與 `逐筆交易明細` 雙工作表 Excel。
 
 4. **`scan_task3.py` (程式A：CLI 排程與批次執行腳本)**
    - 純終端機（CLI）腳本，專供排程工作（Cron、GitHub Actions）自動執行。

@@ -1,7 +1,7 @@
 # 📈 台股量化與基本面雙軌分析平台
 **Taiwan Stock Quant & Fundamental Analysis Platform**
 
-基於 Python 與 Streamlit 開發的全方位台股技術面量化、總經波動率與外資資金流向監控、空頭避風港選股、獨立並行「均線極致壓縮後一陽穿多線」右側突破選股（v11）、歷史回測驗證引擎、威科夫吸籌（Wyckoff Accumulation）量化偵測、實體波段留倉量（Real Turnover Volume）籌碼判讀，以及機構級基本面分析系統。本系統採用「核心邏輯抽離（Single Source of Truth）」的三層模組化架構，維持高度鬆散耦合，確保全市場自動化排程掃描、歷史回測驗證與 Web 互動介面邏輯保持 100% 同步。
+基於 Python 與 Streamlit 開發的全方位台股技術面量化、總經波動率與外資資金流向監控、空頭避風港選股、獨立並行「均線極致壓縮後一陽穿多線」右側突破選股（v11）、歷史回測驗證引擎（v4）、威科夫吸籌（Wyckoff Accumulation）量化偵測、實體波段留倉量（Real Turnover Volume）籌碼判讀，以及機構級基本面分析系統。本系統採用「核心邏輯抽離（Single Source of Truth）」的三層模組化架構，維持高度鬆散耦合，確保全市場自動化排程掃描、歷史回測驗證與 Web 互動介面邏輯保持 100% 同步。
 
 ---
 
@@ -12,7 +12,7 @@
 ```text
 ├── strategy_core.py                     # 核心運算庫：波動率體制監控、外資資金流向、方案B空頭避風港、威科夫吸籌偵測、實體波段留倉量分析、朱氏技術分析體系、指標計算(含ATR14)、8大選股策略、財報診斷、幾何狀態機、三級備援爬蟲、雲端上傳
 ├── ma_squeeze_strategy.py               # 獨立並行策略模組 (v11)：均線極致壓縮後一陽穿多線（一票否決制、還原月KD近12月金叉、點火強度與K棒品質、30日回測存活與防出貨檢核）
-├── backtest_ma_squeeze.py               # 歷史回測驗證腳本：無未來函數逐日回測 v11 策略，輸出勝率、盈虧比、期望值、MDD 與逐筆明細 Excel 報表
+├── backtest_ma_squeeze.py               # 歷史回測驗證腳本 (v4)：無未來函數逐日回測 v11 策略，採「分批鎖利＋防微破洗盤＋20MA波段抱單制」，輸出雙工作表 Excel 報表
 ├── .github/workflows/
 │   └── backtest_ma_squeeze.yml          # GitHub Actions 手動觸發回測工作流程（workflow_dispatch + Artifact 報表下載）
 ├── app.py                               # Streamlit 互動式視覺化分析平台（Web UI，共 7 大分頁）
@@ -51,10 +51,14 @@
   - 30 日回測僅計入點火強度 $\ge 1/3$ 且 K 棒品質達標之紀錄，並對最近一次突破日 $t_0$ 執行**存活與防出貨檢核**（基準日收盤守住 $t_0$ 低點、站穩走揚 20MA、相對 $t_0$ 收盤漲跌幅介於 $-3\% \sim +15\%$，且 $t_0$ 隔日至基準日間無跌幅 $\ge 3.5\%$ 兼爆量 $> 5\text{MA} \times 1.5$ 之長黑出貨 K）。
 - 固定輸出 5 項報表欄位：`均線壓縮一陽穿多線`、`均線壓縮診斷`、`均線壓縮極差(%)`、`壓縮布林帶寬(%)`、`突破量比(5MA)`，並於 `演算法建議結果` 後方附加 `均線壓縮一陽穿多線回測滿足次數`、`飆股點火強度(當日)`、`均線壓縮飆股點火30日回測次數`。
 
-### 3) `backtest_ma_squeeze.py`（歷史回測驗證引擎）
-- 專為 `ma_squeeze_strategy.py` (v11) 設計的獨立歷史績效驗證腳本，全程採無未來函數（Point-in-Time）模擬，支援單檔指定測試與全市場上市櫃普通股批次驗證。
-- 自動往前多下載 2 年暖機日線以確保 `120MA` 與近 12 個月還原月 KD 準確收斂；訊號隔日（$t+1$）開盤買進並自動剔除一字漲停鎖死虛假交易，單筆扣除 $0.585\%$ 來回手續費與證交稅。
-- 產出雙工作表 Excel 報表（`總覽與分層績效`、`逐筆交易明細`），自動拆分整體總覽、點火分級、大盤多空濾網（`^TWII` vs. `20MA`）與年度績效。
+### 3) `backtest_ma_squeeze.py`（歷史回測驗證引擎 v4）
+- 專為 `ma_squeeze_strategy.py` (v11) 設計的獨立無未來函數歷史績效驗證腳本，支援單檔指定測試與全市場上市櫃普通股批次驗證。
+- 自動往前多下載 2 年暖機日線（確保 `120MA` 與近 12 個月還原月 KD 準確）；訊號隔日（$t+1$）開盤買進並自動剔除一字漲停鎖死虛假交易。
+- **v4 出場機制（分批鎖利＋防微破洗盤＋20MA 波段抱單制）**：
+  - **硬停損（100% 全清）**：收盤價 $<$ 訊號日最低價，立即全清。
+  - **第一段停利（先賣 50% 鎖利）**：滿足「高檔爆量長上影（滿 3 日、盤中浮盈 $\ge +15\%$、量 $\ge 1.8\times 5\text{MA}$、振幅 $\ge 2\%$、上影 $\ge 40\%$ 振幅）」或「防微破之鎖利爆量支撐（爆量 $\ge 1.5\times 5\text{MA}$ 且低點 $\ge$ 進場價 $+5\%$ 建立／上移支撐，後續連 2 日收盤跌破或單日帶量黑 K 深破 $> 2.5\%$）」即先賣出 50% 鎖利。
+  - **第二段停利（剩餘 50% 守 20MA 抱整段）**：第一段鎖利後，餘倉改守 20MA，連續 2 日收盤跌破 20MA 或達最長持有上限（預設 60 日）全清；兩段分別扣除 $0.585\%$ 摩擦成本並以 50%/50% 加權計算淨報酬。
+- 產出雙工作表 Excel 報表（`總覽與分層績效`、`逐筆交易明細`，含 `半倉出場日期`、`半倉出場價`、`半倉出場原因`、`爆量關鍵支撐價`、`爆量支撐日期`），並向下相容舊版 Workflow `--trail-ma` 參數。
 
 ### 4) `app.py`（展示層 / Web UI）
 提供直覺式操作介面，包含：
@@ -187,23 +191,25 @@ python scan_task3.py
 export SCAN_EXPORT_FORMAT="xlsx"   # 支援 xlsx / csv / both
 ```
 
-### 3) 執行歷史回測驗證（`backtest_ma_squeeze.py`）
+### 3) 執行歷史回測驗證（`backtest_ma_squeeze.py` v4）
 
 #### 本機 CLI 執行
 ```bash
 # 1. 快速驗證指定個股
-python backtest_ma_squeeze.py --tickers 6147,6909,2344,3029 --start 2024-01-01 --end 2026-04-30
+python backtest_ma_squeeze.py --tickers 6147,6909,2344,3029 --start 2025-08-01 --end 2026-08-31
 
-# 2. 全市場普通股 2024~2025 完整回測（預設 150 元以下、破 10MA 停利、最長持有 60 日）
-python backtest_ma_squeeze.py --start 2024-01-01 --end 2025-12-31 --max-price 150 --trail-ma 10
+# 2. 全市場普通股 2024~2025 完整回測（預設 150 元以下、v4 分批鎖利＋餘倉守 20MA）
+python backtest_ma_squeeze.py --start 2024-01-01 --end 2025-12-31 --max-price 150
 
-# 3. 改測 5MA 移動停利與不限股價
-python backtest_ma_squeeze.py --start 2024-01-01 --end 2025-12-31 --max-price 0 --trail-ma 5 --output bt_5ma.xlsx
+# 3. 微調高檔長上影與爆量支撐門檻
+python backtest_ma_squeeze.py --start 2024-01-01 --end 2025-12-31 \
+  --upper-shadow-min-profit 15 --pivot-min-profit 5 \
+  --support-confirm-days 2 --support-deep-break 2.5 --ma20-confirm-days 2
 ```
 
 #### GitHub Actions 手動觸發執行
-1. 將 `backtest_ma_squeeze.py` 置於專案根目錄，並新增 `.github/workflows/backtest_ma_squeeze.yml`（設定 `workflow_dispatch` 輸入參數 `start`、`end`、`tickers`、`max_price`、`trail_ma`、`max_hold`，並透過 `actions/upload-artifact@v4` 上傳報表）。
-2. 進入 GitHub 儲存庫上方的 **Actions** 分頁，點選 **回測驗證 - 均線壓縮一陽穿多線 (v11)** $\rightarrow$ **Run workflow**。
+1. 將 `backtest_ma_squeeze.py`（v4）置於專案根目錄，並配置 `.github/workflows/backtest_ma_squeeze.yml`（設定 `workflow_dispatch` 輸入參數與 `actions/upload-artifact@v4` 上傳報表）。
+2. 進入 GitHub 儲存庫上方的 **Actions** 分頁，點選 **回測驗證 - 均線壓縮一陽穿多線 (v11)** $\rightarrow$ **Run workflow**（`tickers` 留空即掃描全市場普通股）。
 3. 執行完畢後，於該次執行紀錄最下方的 **Artifacts** 區塊即可下載 `backtest_ma_squeeze_report.xlsx`（含 `總覽與分層績效` 與 `逐筆交易明細` 雙工作表）。
 
 ---
@@ -263,19 +269,3 @@ export GAS_SECRET_TOKEN="你的自訂安全性Token"
 * **30 日回測統計**：`MASqueezeBreakoutStrategy.count_ignition_lookback_passes(df, base_offset, lookback_days=30)` 統計不含基準日當天、往前 30 個交易日內同時滿足「均線壓縮一陽穿多線」、「3 項飆股點火全中」且「K 棒品質確認通過」的總次數，並同步套用存活與防出貨檢核。
 
 * **條件 5（還原月K KD 近 12 月金叉硬性濾網，當日與 30 日回測一致）**：`MASqueezeBreakoutStrategy.evaluate()` 逐日以無未來函數方式計算還原月K之 `KD(9,3,3)`（僅取過去已完成月份＋當月截至當日之累積高低與收盤價），嚴格要求：(1) 近 12 個月內曾發生金叉（`K > D` 且前月 `K <= D`）；(2) 金叉發生後至當日不可出現死叉（每個後續月份至當日皆維持 `K > D`）；不強迫月 K 與月 D 不能往下走。未滿足則直接判定不通過（`MA_Squeeze_Pass = False`、`MA_Squeeze_Ignition_Pass = False`），30 日回測計數亦完全套用相同邏輯。
-
----
-
-## 📌 總結
-
-本平台整合了：
-- 跨市場波動率體制與避險／反彈監控（純 `yfinance`、無封鎖風險）
-- 外資實質資金流向監控（證交所 `BFI82U` 現貨買賣超連動 `USD/TWD` 匯率與本地歷史追蹤）
-- 空頭避風港強勢股盤後掃描器（方案 B：大盤雙波回測閘門 + 季線抗跌與 RS 強勢篩選）
-- 第一階段月均量 $> 300$ 張流動性濾網、技術面 8 大策略量化掃描（含 60 分 K 雙底、雙軌均線糾結與多級別背離），以及獨立並行之「均線極致壓縮後一陽穿多線」策略（`ma_squeeze_strategy.py` v11）
-- 無未來函數歷史回測驗證腳本（`backtest_ma_squeeze.py`）與 GitHub Actions 手動觸發驗證流程
-- 第二階段威科夫吸籌（Wyckoff Accumulation）嚴格順序狀態機與朱氏技術分析實戰體系獨立診斷
-- 入選標的實體波段留倉量後置分析（當沖率、實體 20 日均量、實體量比與日期同步檢核）
-- 財報三表交叉診斷與合約負債防誤判引擎
-- 幾何滿足點測距與量化型態狀態機
-- 五工作表自動化排程、`.xlsx`／`.csv` 雙格式匯出（含空表結構保留）與 JSON + Base64 雲端無損備份
