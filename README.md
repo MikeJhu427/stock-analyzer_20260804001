@@ -1,7 +1,7 @@
 # 📈 台股量化與基本面雙軌分析平台
 **Taiwan Stock Quant & Fundamental Analysis Platform**
 
-基於 Python 與 Streamlit 開發的全方位台股技術面量化、總經波動率與外資資金流向監控、空頭避風港選股、獨立並行「均線極致壓縮後一陽穿多線」右側突破選股（v11）、歷史回測驗證引擎（v5）、威科夫吸籌（Wyckoff Accumulation）量化偵測、實體波段留倉量（Real Turnover Volume）籌碼判讀，以及機構級基本面分析系統。本系統採用「核心邏輯抽離（Single Source of Truth）」的三層模組化架構，維持高度鬆散耦合，確保全市場自動化排程掃描、歷史回測驗證與 Web 互動介面邏輯保持 100% 同步。
+基於 Python 與 Streamlit 開發的全方位台股技術面量化、總經波動率與外資資金流向監控、空頭避風港選股、獨立並行「均線極致壓縮後一陽穿多線」右側突破選股（v11）、歷史回測與多維度排列組合網格驗證引擎（v5 / Grid）、威科夫吸籌（Wyckoff Accumulation）量化偵測、實體波段留倉量（Real Turnover Volume）籌碼判讀，以及機構級基本面分析系統。本系統採用「核心邏輯抽離（Single Source of Truth）」的三層模組化架構，維持高度鬆散耦合，確保全市場自動化排程掃描、歷史回測驗證與 Web 互動介面邏輯保持 100% 同步。
 
 ---
 
@@ -12,9 +12,11 @@
 ```text
 ├── strategy_core.py                     # 核心運算庫：波動率體制監控、外資資金流向、方案B空頭避風港、威科夫吸籌偵測、實體波段留倉量分析、朱氏技術分析體系、指標計算(含ATR14)、8大選股策略、財報診斷、幾何狀態機、三級備援爬蟲、雲端上傳
 ├── ma_squeeze_strategy.py               # 獨立並行策略模組 (v11)：均線極致壓縮後一陽穿多線（一票否決制、還原月KD近12月金叉、點火強度與過熱警示標籤、30日回測存活與防出貨檢核）
-├── backtest_ma_squeeze.py               # 歷史回測驗證腳本 (v5)：無未來函數逐日回測 v11 策略，採「全倉守硬停損＋連2日破20MA抱滿波段＋過熱追高濾網」，輸出雙工作表 Excel 報表
+├── backtest_ma_squeeze.py               # 歷史回測驗證腳本 (v5)：無未來函數逐日回測 v11 策略，採「全倉守硬停損＋保本停損＋連2日破20MA抱滿波段＋過熱追高濾網」，輸出雙工作表 Excel 報表
+├── backtest_ma_squeeze_grid.py          # 多維度排列組合網格回測腳本 (Grid Search)：單次下載全市場日線，記憶體內同步跑完所有條件排列組合並寫入單一 XLSX 多分頁報表
 ├── .github/workflows/
-│   └── backtest_ma_squeeze.yml          # GitHub Actions 手動觸發回測工作流程（workflow_dispatch + Artifact 報表下載）
+│   ├── backtest_ma_squeeze.yml          # GitHub Actions 單一組合回測工作流程（workflow_dispatch + Artifact 報表下載）
+│   └── ma_squeeze_grid_sheets.yml       # GitHub Actions 多排列組合單一 XLSX 多工作表回測工作流程
 ├── app.py                               # Streamlit 互動式視覺化分析平台（Web UI，共 7 大分頁）
 ├── scan_task3.py                        # 全市場自動化批次掃描引擎（CLI / GitHub Actions / Cron，5 工作表 Excel、CSV 與方案 B CSV 輸出）
 ├── params_config.json                   # 自訂策略參數設定檔（本機自動保存）
@@ -52,15 +54,23 @@
   - 30 日回測納入點火強度 $\ge 0/3$（`lookback_min_ignition_score = 0`）之有效壓縮突破紀錄（區間內累計出現「具點火失敗風險」達 `3` 次以上才排除），並對最近一次突破日 $t_0$ 執行**存活與防出貨檢核**（基準日收盤守住 $t_0$ 低點、站穩 `20MA`、相對 $t_0$ 收盤漲跌幅介於 $-5.0\% \sim +30.0\%$，且 $t_0$ 隔日至基準日間無連續 `3` 個交易日出現「收黑且相對 $t_0$ 收盤跌幅 $\le -5.0\%$」之出貨走勢）。
 - 固定輸出 5 項報表欄位：`均線壓縮一陽穿多線`、`均線壓縮診斷`、`均線壓縮極差(%)`、`壓縮布林帶寬(%)`、`突破量比(5MA)`，並於 `演算法建議結果` 後方附加 `均線壓縮一陽穿多線回測滿足次數`、`飆股點火強度(當日)`、`均線壓縮飆股點火30日回測次數`。
 
-### 3) `backtest_ma_squeeze.py`（歷史回測驗證引擎 v5）
-- 專為 `ma_squeeze_strategy.py` (v11) 設計的獨立無未來函數歷史績效驗證腳本，支援單檔指定測試與全市場上市櫃普通股批次驗證。
-- 自動往前多下載 2 年暖機日線（確保 `120MA` 與近 12 個月還原月 KD 準確）；訊號隔日（$t+1$）開盤全倉（100%）買進並自動剔除一字漲停鎖死虛假交易。
-- **v5 進出場機制（全倉守硬停損＋連 2 日破 20MA 抱滿波段＋過熱追高濾網）**：
-  - **進場過熱追高濾網（預設啟用，可用參數調整或關閉）**：預設排除突破量比（5MA）$> 4.0\times$（`--max-vol-mult 4.0`）以及標記 `MA_Squeeze_Overheat_Flag == True`（`--exclude-overheat`，可用 `--no-exclude-overheat` 關閉）之追高訊號，專注捕捉剛啟動之低過熱主升段。
-  - **硬停損（全倉 100%）**：收盤價 $<$ 訊號日 $t$ 最低價（起漲防線），立即全清出場。
-  - **波段移動停利（全倉 100% 抱整段）**：進場次日（$t+2$）起，**連續 2 個交易日收盤價 $<$ 20MA（月線）**（`--ma20-confirm-days 2`）或達最長持有上限（`--max-hold 60`）全清出場，完整吃滿主升段並避免中段分批鎖利過早下車。
-  - **摩擦成本**：單筆統一扣除 $0.585\%$（買賣手續費 $0.1425\% \times 2$ ＋ 證交稅 $0.3\%$）。
-- 產出雙工作表 Excel 報表（`總覽與分層績效`、`逐筆交易明細`，含 `過熱警示` 欄位），並向下相容舊版 Workflow `--trail-ma` 參數。
+### 3) `backtest_ma_squeeze.py`（單一組合回測驗證引擎 v5）與 `backtest_ma_squeeze_grid.py`（多排列組合單一 XLSX 分頁網格引擎）
+- **`backtest_ma_squeeze.py` (v5)**：
+  - 專為 `ma_squeeze_strategy.py` (v11) 設計的無未來函數歷史績效驗證腳本，支援單檔指定測試與全市場上市櫃普通股批次驗證；自動往前多抓 2 年暖機日線，訊號隔日（$t+1$）開盤全倉（100%）買進並排除一字漲停鎖死虛假交易。
+  - **進出場與防守機制**：
+    - **過熱追高濾網（預設啟用）**：排除突破量比（5MA）$> 4.0\times$（`--max-vol-mult 4.0`）以及標記 `MA_Squeeze_Overheat_Flag == True`（`--exclude-overheat`，可用 `--no-exclude-overheat` 關閉）之追高訊號。
+    - **保本停損上移（`--breakeven-trigger 6.0`，`0` 可關閉）**：全倉進場後一旦波段最大浮盈達 `+6.0%`，將防守線上移至覆蓋來回 `0.585%` 交易成本的保本價，避免曾浮盈逾 `6%～15%` 卻抱回倒賠。
+    - **硬停損與波段停利（全倉 100% 進出）**：收盤價 $<$ 訊號日 $t$ 最低點立即硬停損；進場次日（$t+2$）起，**連續 2 個交易日收盤價 $<$ 20MA（月線）**（`--ma20-confirm-days 2`）或達最長持有上限（`--max-hold 60`）全清出場，單筆扣除 $0.585\%$ 摩擦成本。
+  - 產出雙工作表 Excel 報表（`總覽與分層績效`、`逐筆交易明細`）。
+- **`backtest_ma_squeeze_grid.py`（多維度排列組合網格回測引擎 + `.github/workflows/ma_squeeze_grid_sheets.yml`）**：
+  - 僅下載並預計算一次全市場普通股與 `^TWII` 歷史日線，在記憶體中同步執行所有條件排列組合，並將結果寫入**同一個 `.xlsx` 檔案的不同工作表（`backtest_ma_squeeze_all_combos.xlsx`）**。
+  - **預設測試 5 大條件維度（共 40 組不重複有效組合）**：
+    1. **過熱濾網（`--grid-overheat`）**：`開啟` vs. `關閉`
+    2. **突破量比上限（`--grid-vol-mults`）**：`<= 4.0x` vs. `0（不限）`
+    3. **大盤多頭濾網（`--grid-bull`）**：`多空皆做` vs. `僅大盤多頭（TWII >= 20MA）進場`
+    4. **保本觸發浮盈（`--grid-be-triggers`）**：`0（關閉）` vs. `+6.0%` vs. `+8.0%`
+    5. **保本判定方式（`--grid-be-modes`）**：`intraday`（盤中觸及保本價即成交，模擬券商觸價智慧單） vs. `close`（收盤跌破保本價才賣）
+  - **單一 Excel 輸出結構**：`Sheet 1` 為 **`總覽比較表`**（依獲利因子與單筆期望值排序，並同時顯示 `2024~2025平均報酬(%)` 與 `2026平均報酬(%)` 分期對照），`Sheet 2..N` 為各組合獨立工作表（如 `C01_濾熱_量4x_多空_無保本`），完整保存該組逐筆交易明細；亦支援透過 `--config` 讀取外部 YAML/JSON 自訂多情境清單。
 
 ### 4) `app.py`（展示層 / Web UI）
 提供直覺式操作介面，包含：
@@ -161,6 +171,7 @@ requests
 urllib3
 scipy
 openpyxl
+pyyaml
 ```
 
 執行安裝：
@@ -193,25 +204,33 @@ python scan_task3.py
 export SCAN_EXPORT_FORMAT="xlsx"   # 支援 xlsx / csv / both
 ```
 
-### 3) 執行歷史回測驗證（`backtest_ma_squeeze.py` v5）
+### 3) 執行歷史回測與多維度排列組合驗證
 
-#### 本機 CLI 執行
+#### A. 單一參數組合歷史回測（`backtest_ma_squeeze.py` v5）
 ```bash
-# 1. 快速驗證指定個股（預設排除過熱與量比>4.0x，全倉守硬停損＋連2日破20MA抱滿波段）
+# 1. 快速驗證指定個股（預設排除過熱、量比<=4.0x、+6%啟動保本、連2日破20MA抱滿波段）
 python backtest_ma_squeeze.py --tickers 6147,6909,2344,3029 --start 2025-08-01 --end 2026-08-31
 
 # 2. 全市場普通股完整回測（預設 150 元以下）
 python backtest_ma_squeeze.py --start 2025-08-01 --end 2026-08-31 --max-price 150
 
-# 3. 關閉過熱濾網與量比上限，單獨測試純全倉抱 20MA 出場表現
+# 3. 關閉保本停損與過熱濾網，單獨測試純全倉抱 20MA 出場表現
 python backtest_ma_squeeze.py --start 2025-08-01 --end 2026-08-31 \
-  --no-exclude-overheat --max-vol-mult 0 --ma20-confirm-days 2
+  --breakeven-trigger 0 --no-exclude-overheat --max-vol-mult 0
 ```
 
-#### GitHub Actions 手動觸發執行
-1. 將 `backtest_ma_squeeze.py`（v5）置於專案根目錄，並配置 `.github/workflows/backtest_ma_squeeze.yml`（設定 `workflow_dispatch` 輸入參數與 `actions/upload-artifact@v4` 上傳報表）。
-2. 進入 GitHub 儲存庫上方的 **Actions** 分頁，點選 **回測驗證 - 均線壓縮一陽穿多線 (v11)** $\rightarrow$ **Run workflow**（`tickers` 留空即掃描全市場普通股）。
-3. 執行完畢後，於該次執行紀錄最下方的 **Artifacts** 區塊即可下載 `backtest_ma_squeeze_report.xlsx`（含 `總覽與分層績效` 與 `逐筆交易明細` 雙工作表）。
+#### B. 多維度排列組合單一 XLSX 分頁網格回測（`backtest_ma_squeeze_grid.py`）
+```bash
+# 1. 一次下載全市場日線並跑完 40 組排列組合，寫入單一 backtest_ma_squeeze_all_combos.xlsx 不同工作表
+python backtest_ma_squeeze_grid.py --start 2024-01-01 --end 2026-08-31 --max-price 150
+
+# 2. 放寬股價上限至 300 元測試
+python backtest_ma_squeeze_grid.py --start 2024-01-01 --end 2026-08-31 --max-price 300
+```
+
+#### C. GitHub Actions 手動觸發執行
+1. 單一組合回測：進入 **Actions** $\rightarrow$ **回測驗證 - 均線壓縮一陽穿多線 (v11)**（`.github/workflows/backtest_ma_squeeze.yml`）$\rightarrow$ **Run workflow**。
+2. 多排列組合單一 XLSX 分頁回測：進入 **Actions** $\rightarrow$ **Run MA Squeeze All-Combos Single XLSX Backtest**（`.github/workflows/ma_squeeze_grid_sheets.yml`）$\rightarrow$ **Run workflow**，執行完畢後於 **Artifacts** 下載 `backtest_ma_squeeze_all_combos.xlsx`（Sheet 1 為 `總覽比較表`，Sheet 2..41 為各組獨立交易明細工作表）。
 
 ---
 
