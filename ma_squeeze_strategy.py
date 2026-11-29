@@ -51,7 +51,8 @@ MA_SQUEEZE_DEFAULT_PARAMS = {
     "ignition_high_lookback": 60,
     "ignition_min_kd_spread": 12.0,
     "ignition_min_macd_hist_pct": 0.30,
-    "ignition_max_upper_shadow_range_ratio": 0.15,
+    "ignition_max_upper_shadow_range_ratio": 0.22,
+    "ignition_max_upper_shadow_body_ratio": 0.50,
     "ignition_min_body_range_ratio": 0.40,
     "monthly_kd_n": 9,
     "monthly_kd_m1": 3,
@@ -376,6 +377,7 @@ class MASqueezeBreakoutStrategy:
         ign_min_kd_spread = float(cfg["ignition_min_kd_spread"])
         ign_min_macd_pct = float(cfg["ignition_min_macd_hist_pct"])
         ign_max_ushadow_range = float(cfg["ignition_max_upper_shadow_range_ratio"])
+        ign_max_ushadow_body = float(cfg["ignition_max_upper_shadow_body_ratio"])
         ign_min_body_range = float(cfg["ignition_min_body_range_ratio"])
 
         pass_arr = np.zeros(len(work), dtype=bool)
@@ -426,12 +428,18 @@ class MASqueezeBreakoutStrategy:
                 if kd_spread_i >= ign_min_kd_spread and macd_pct_i >= ign_min_macd_pct:
                     ign_hits.append("動能爆發")
 
-            # 點火確認 K 棒品質：上影線 < 整體振幅 15% 且 實體 > 整體振幅 40%
+            # 點火確認 K 棒品質：上影線 < 整體振幅 22%、上影線長度 < 實體長度 50%，且實體 > 整體振幅 40%
             total_range_i = h_i - l_i if pd.notna(l_i) else 0.0
-            if total_range_i > 0:
-                ushadow_range_ratio = (h_i - max(o_i, c_i)) / total_range_i
-                body_range_ratio = abs(c_i - o_i) / total_range_i
-                kbar_ign_ok = (ushadow_range_ratio < ign_max_ushadow_range) and (body_range_ratio > ign_min_body_range)
+            body_len_i = abs(c_i - o_i)
+            ushadow_len_i = h_i - max(o_i, c_i)
+            if total_range_i > 0 and body_len_i > 0:
+                ushadow_range_ratio = ushadow_len_i / total_range_i
+                body_range_ratio = body_len_i / total_range_i
+                kbar_ign_ok = (
+                    (ushadow_range_ratio < ign_max_ushadow_range)
+                    and (ushadow_len_i < body_len_i * ign_max_ushadow_body)
+                    and (body_range_ratio > ign_min_body_range)
+                )
             else:
                 kbar_ign_ok = False
 
