@@ -6,11 +6,11 @@ on:
       start:
         description: '回測起始日 (YYYY-MM-DD)'
         required: true
-        default: '2024-01-01'
+        default: '2025-08-01'
       end:
         description: '回測結束日 (YYYY-MM-DD)'
         required: true
-        default: '2025-12-31'
+        default: '2026-08-31'
       tickers:
         description: '指定代號（逗號分隔，留空＝全市場普通股）'
         required: false
