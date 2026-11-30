@@ -583,6 +583,71 @@ if selected_page == "🛡️ 跨市場波動率監控":
         bc3.metric("目前空頭結構是否仍然成立", br_res["目前空頭結構是否仍然成立"], delta=f"外資期貨:{int(br_res['外資期貨淨未平倉(口)']):+,}({br_res['外資期貨資料日期']})" if pd.notna(br_res["外資期貨淨未平倉(口)"]) else f"現期貨:{br_res['外資現貨期貨同步偏空(2分)']}分", delta_color="off")
         bc4.metric("破昨低 / OTC / 轉升", f"{br_res['跌破前一日低點(2分)']} / {br_res['OTC同步轉弱(1分)']} / {br_res['VIX或VXN重新向上(1分)']} 分", delta=br_res["空方評分診斷摘要"], delta_color="off")
         st.dataframe(core.BearishSignalScorer.to_report_dataframe(br_res), use_container_width=True, hide_index=True)
+
+        with st.expander("🔁 加權指數 (^TWII) 空方訊號歷史區間回測（可指定起訖日期）", expanded=False):
+            tw_tz_bt = datetime.timezone(datetime.timedelta(hours=8))
+            today_bt = datetime.datetime.now(tw_tz_bt).date()
+            default_start_bt = today_bt - datetime.timedelta(days=180)
+
+            bt_c1, bt_c2, bt_c3, bt_c4, bt_c5 = st.columns([1.2, 1.2, 1, 1, 1])
+            with bt_c1:
+                bt_start = st.date_input("回測起始日期", value=default_start_bt, key="bearish_bt_start")
+            with bt_c2:
+                bt_end = st.date_input("回測結束日期", value=today_bt, key="bearish_bt_end")
+            with bt_c3:
+                bt_entry_score = st.number_input("進場最低分數", min_value=1, max_value=9, value=5, step=1, key="bearish_bt_entry_score")
+            with bt_c4:
+                bt_hold_days = st.number_input("最長持有(交易日)", min_value=1, max_value=60, value=15, step=1, key="bearish_bt_hold_days")
+            with bt_c5:
+                bt_exit_score = st.number_input("轉弱平倉分數(<)", min_value=0, max_value=8, value=3, step=1, key="bearish_bt_exit_score")
+
+            if st.button("🚀 執行加權指數空方訊號回測", type="primary", key="run_bearish_bt_btn"):
+                with st.spinner("⏳ 正在下載加權指數與總經籌碼歷史資料進行逐日回測..."):
+                    bt_res = core.BearishSignalScorer.backtest(
+                        start_date=str(bt_start),
+                        end_date=str(bt_end),
+                        entry_score_threshold=int(bt_entry_score),
+                        hold_days=int(bt_hold_days),
+                        exit_score_below=int(bt_exit_score),
+                        session=core.get_yf_session()
+                    )
+                    st.session_state.bearish_bt_res = bt_res
+
+            if "bearish_bt_res" in st.session_state:
+                bt_res = st.session_state.bearish_bt_res
+                if not isinstance(bt_res, dict) or bt_res.get("status") != "success":
+                    st.error(f"❌ {bt_res.get('msg', '回測執行失敗') if isinstance(bt_res, dict) else '回測異常'}")
+                else:
+                    sm = bt_res["summary"]
+                    s1, s2, s3, s4, s5 = st.columns(5)
+                    s1.metric("觸發交易次數", f"{sm['交易次數']} 次")
+                    s2.metric("勝率", f"{sm['勝率(%)']:.2f}%")
+                    s3.metric("累計損益點數", f"{sm['累計損益點數']:+,.2f} 點")
+                    s4.metric("平均單筆淨報酬", f"{sm['平均淨報酬(%)']:+.2f}%")
+                    s5.metric("盈虧比 / 最大單筆虧損", f"{sm['盈虧比']:.2f} / {sm['最大單筆虧損(%)']:+.2f}%")
+
+                    t_df_bt = bt_res.get("trades_df", pd.DataFrame())
+                    if not t_df_bt.empty:
+                        st.markdown("**📋 逐筆交易明細（^TWII 隔日開盤放空模擬）**")
+                        disp_bt = t_df_bt.copy()
+                        disp_bt.index = range(1, len(disp_bt) + 1)
+                        st.dataframe(disp_bt, use_container_width=True)
+
+                        buf_bt = io.BytesIO()
+                        with pd.ExcelWriter(buf_bt, engine="openpyxl") as writer:
+                            pd.DataFrame([sm]).to_excel(writer, sheet_name="回測績效總覽", index=False)
+                            t_df_bt.to_excel(writer, sheet_name="逐筆交易明細", index=False)
+                            bt_res["daily_scores_df"].to_excel(writer, sheet_name="每日空方分數軌跡", index=False)
+                        buf_bt.seek(0)
+                        st.download_button(
+                            label="📥 下載加權指數空方回測報表 (Excel)",
+                            data=buf_bt.read(),
+                            file_name=f"twii_bearish_backtest_{bt_start}_{bt_end}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            key="dl_bearish_bt_xlsx"
+                        )
+                    else:
+                        st.info(f"在 {sm['回測區間']} 期間內，無符合「空方分數 >= {bt_entry_score} 分且空頭結構成立」之進場訊號。")
     except Exception as be:
         st.warning(f"⚠️ 空方訊號評分獨立區塊顯示異常：{str(be)}")
 

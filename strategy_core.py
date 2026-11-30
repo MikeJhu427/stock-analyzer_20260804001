@@ -5200,6 +5200,297 @@ class BearishSignalScorer:
         except Exception as e:
             return BearishSignalScorer.empty_result(f"計算異常:{str(e)[:20]}")
 
+
+    @staticmethod
+    def backtest(
+        start_date: str,
+        end_date: str,
+        entry_score_threshold: int = 5,
+        hold_days: int = 15,
+        exit_score_below: int = 3,
+        round_trip_cost: float = 0.002,
+        session: Optional[requests.Session] = None,
+        config: Optional[Dict] = None
+    ) -> Dict:
+        """
+        無未來函數（Point-in-Time）加權指數 (^TWII) 空方訊號歷史區間回測：
+        - 進場：收盤空方訊號總分 >= entry_score_threshold 且空頭結構未失效時，隔日 (t+1) 開盤建立空單。
+        - 出場：
+          1. 結構失效停損：加權指數有效突破「前波反彈高點壓力價」或空頭結構轉為不成立。
+          2. 訊號轉弱停利：空方訊號總分回落至 exit_score_below 以下（預設 < 3 分）。
+          3. 到期平倉：持有滿 hold_days 個交易日。
+        """
+        try:
+            params = BearishSignalScorer._merge_params(config)
+            sess = session if session is not None else get_yf_session()
+
+            s_ts = pd.to_datetime(start_date).normalize()
+            e_ts = pd.to_datetime(end_date).normalize()
+            if s_ts > e_ts:
+                return {"status": "error", "msg": "起始日期不可晚於結束日期。"}
+
+            dl_start = (s_ts - datetime.timedelta(days=200)).strftime("%Y-%m-%d")
+            dl_end = (e_ts + datetime.timedelta(days=max(45, int(hold_days) * 2 + 15))).strftime("%Y-%m-%d")
+
+            def _dl_ohlcv(sym: str) -> pd.DataFrame:
+                raw = yf.download(sym, start=dl_start, end=dl_end, interval="1d", auto_adjust=False, progress=False, threads=False, session=sess)
+                return BearMarketSafeHavenStrategy._extract_ticker_df(raw, sym, single_ticker=True)
+
+            t_df = _dl_ohlcv("^TWII")
+            if t_df.empty or len(t_df) < 30:
+                return {"status": "error", "msg": "無法取得足夠的加權指數 (^TWII) 歷史資料。"}
+
+            o_df = _dl_ohlcv("^TWOII")
+            if o_df.empty:
+                o_df = _dl_ohlcv("TWOII.TW")
+
+            vix_df = _dl_ohlcv("^VIX")
+            vxn_df = _dl_ohlcv("^VXN")
+
+            # 一次抓取 FinMind 外資台指期歷史淨未平倉
+            fut_oi_map: Dict[str, int] = {}
+            try:
+                url = "https://api.finmindtrade.com/api/v4/data"
+                q_params = {
+                    "dataset": "TaiwanFuturesInstitutionalInvestors",
+                    "data_id": str(params.get("futures_contract", "TX")),
+                    "start_date": dl_start,
+                    "end_date": dl_end
+                }
+                resp = sess.get(url, params=q_params, headers={"User-Agent": "Mozilla/5.0"}, timeout=15, verify=False)
+                if resp.status_code == 200:
+                    f_rows = [r for r in (resp.json().get("data") or []) if "外資" in str(r.get("institutional_investors", "")).replace(" ", "")]
+                    if f_rows:
+                        fdf = pd.DataFrame(f_rows)
+                        fdf["date"] = pd.to_datetime(fdf["date"]).dt.strftime("%Y-%m-%d")
+                        fdf["long_oi"] = pd.to_numeric(fdf.get("long_open_interest_balance_volume", 0), errors="coerce").fillna(0)
+                        fdf["short_oi"] = pd.to_numeric(fdf.get("short_open_interest_balance_volume", 0), errors="coerce").fillna(0)
+                        grp = fdf.groupby("date")[["long_oi", "short_oi"]].sum()
+                        fut_oi_map = (grp["long_oi"] - grp["short_oi"]).astype(int).to_dict()
+            except Exception:
+                fut_oi_map = {}
+
+            # 一次抓取 FinMind 外資現貨買賣超歷史（優先批次，減少逐日請求）
+            spot_net_map: Dict[str, float] = {}
+            try:
+                url = "https://api.finmindtrade.com/api/v4/data"
+                q_params = {
+                    "dataset": "TaiwanStockTotalInstitutionalInvestors",
+                    "start_date": dl_start,
+                    "end_date": dl_end
+                }
+                resp = sess.get(url, params=q_params, headers={"User-Agent": "Mozilla/5.0"}, timeout=15, verify=False)
+                if resp.status_code == 200:
+                    s_rows = [r for r in (resp.json().get("data") or []) if "Foreign" in str(r.get("name", "")) or "外資" in str(r.get("name", ""))]
+                    if s_rows:
+                        sdf = pd.DataFrame(s_rows)
+                        sdf["date"] = pd.to_datetime(sdf["date"]).dt.strftime("%Y-%m-%d")
+                        sdf["buy"] = pd.to_numeric(sdf.get("buy", 0), errors="coerce").fillna(0)
+                        sdf["sell"] = pd.to_numeric(sdf.get("sell", 0), errors="coerce").fillna(0)
+                        grp = sdf.groupby("date")[["buy", "sell"]].sum()
+                        spot_net_map = ((grp["buy"] - grp["sell"]) / 1e8).to_dict()
+            except Exception:
+                spot_net_map = {}
+
+            dates = t_df.index
+            n = len(t_df)
+            daily_records = []
+
+            # Point-in-Time 逐日計算空方分數
+            for i in range(25, n):
+                cur_dt = dates[i]
+                if cur_dt < s_ts - datetime.timedelta(days=10):
+                    continue
+                if cur_dt > e_ts + datetime.timedelta(days=max(30, int(hold_days) * 2)):
+                    break
+
+                dt_str = cur_dt.strftime("%Y-%m-%d")
+                sub_twii = t_df.iloc[:i + 1]
+                sub_otc = o_df[o_df.index <= cur_dt] if not o_df.empty else pd.DataFrame()
+
+                vol_hist = {}
+                if not vix_df.empty:
+                    sv = vix_df[vix_df.index <= cur_dt].copy()
+                    if not sv.empty:
+                        sv["MA5"] = sv["Close"].rolling(5).mean()
+                        vol_hist["^VIX"] = sv
+                if not vxn_df.empty:
+                    sx = vxn_df[vxn_df.index <= cur_dt].copy()
+                    if not sx.empty:
+                        sx["MA5"] = sx["Close"].rolling(5).mean()
+                        vol_hist["^VXN"] = sx
+                vol_slice = {"history": vol_hist} if vol_hist else None
+
+                # 對齊當日或最近可用外資現期貨資料
+                avail_spot_dates = [d for d in spot_net_map.keys() if d <= dt_str]
+                if avail_spot_dates:
+                    last_sd = max(avail_spot_dates)
+                    flow_slice = {"status": "success", "date": last_sd, "foreign_net_yi": spot_net_map[last_sd]}
+                else:
+                    flow_slice = {"status": "unavailable"}
+
+                avail_fut_dates = [d for d in fut_oi_map.keys() if d <= dt_str]
+                if avail_fut_dates:
+                    last_fd = max(avail_fut_dates)
+                    noi = fut_oi_map[last_fd]
+                    fut_slice = {"status": "success", "date": last_fd, "net_oi": noi, "is_bearish": bool(noi < 0)}
+                else:
+                    fut_slice = {"status": "unavailable"}
+
+                ev = BearishSignalScorer.evaluate(
+                    session=sess,
+                    config=config,
+                    vol_res=vol_slice,
+                    flow_res=flow_slice,
+                    twii_df=sub_twii,
+                    otc_df=sub_otc,
+                    fut_res=fut_slice
+                )
+                daily_records.append({
+                    "idx": i,
+                    "date": cur_dt,
+                    "date_str": dt_str,
+                    "open": float(t_df["Open"].iloc[i]),
+                    "high": float(t_df["High"].iloc[i]),
+                    "low": float(t_df["Low"].iloc[i]),
+                    "close": float(t_df["Close"].iloc[i]),
+                    "score": int(ev["空方訊號總分"]),
+                    "light": ev["空方訊號燈號"],
+                    "res_high": ev["前波反彈高點壓力價"],
+                    "high_status": ev["前波高點狀態"],
+                    "bear_valid": ev["目前空頭結構是否仍然成立"],
+                    "diag": ev["空方評分診斷摘要"]
+                })
+
+            if not daily_records:
+                return {"status": "error", "msg": "指定回測區間內無有效交易日資料。"}
+
+            rec_df = pd.DataFrame(daily_records)
+            trades = []
+            k = 0
+            m = len(rec_df)
+
+            while k < m - 1:
+                row = rec_df.iloc[k]
+                if row["date"] < s_ts:
+                    k += 1
+                    continue
+                if row["date"] > e_ts:
+                    break
+
+                struct_ok = not str(row["bear_valid"]).startswith("❌")
+                if row["score"] >= int(entry_score_threshold) and struct_ok:
+                    entry_k = k + 1
+                    entry_row = rec_df.iloc[entry_k]
+                    entry_price = float(entry_row["open"])
+                    ref_res = float(row["res_high"]) if pd.notna(row["res_high"]) else np.nan
+
+                    exit_k = min(m - 1, entry_k + int(hold_days) - 1)
+                    exit_reason = f"到期平倉({hold_days}日)"
+                    max_fav_pts = 0.0
+                    max_adv_pts = 0.0
+
+                    for j in range(entry_k, min(m, entry_k + int(hold_days))):
+                        cur_r = rec_df.iloc[j]
+                        fav = entry_price - float(cur_r["low"])
+                        adv = float(cur_r["high"]) - entry_price
+                        if fav > max_fav_pts:
+                            max_fav_pts = fav
+                        if adv > max_adv_pts:
+                            max_adv_pts = adv
+
+                        # 1. 結構失效停損（突破前波反彈高點或空頭結構轉為不成立）
+                        if str(cur_r["bear_valid"]).startswith("❌") or "突破" in str(cur_r["high_status"]):
+                            exit_k = j
+                            exit_reason = "結構失效停損(突破前波高點)"
+                            break
+
+                        # 2. 空方訊號轉弱停利（進場次日起分數跌破 exit_score_below）
+                        if j > entry_k and int(cur_r["score"]) < int(exit_score_below):
+                            exit_k = j
+                            exit_reason = f"訊號轉弱平倉(<{exit_score_below}分)"
+                            break
+
+                    exit_row = rec_df.iloc[exit_k]
+                    exit_price = float(exit_row["close"])
+                    # 做空報酬率 = (進場價 - 出場價) / 進場價 - 交易成本
+                    gross_pct = (entry_price - exit_price) / entry_price * 100.0
+                    net_pct = gross_pct - (float(round_trip_cost) * 100.0)
+                    pts_diff = round(entry_price - exit_price, 2)
+
+                    trades.append({
+                        "訊號日期": row["date_str"],
+                        "訊號空方分數": int(row["score"]),
+                        "訊號燈號": row["light"],
+                        "前波反彈高點": round(ref_res, 2) if pd.notna(ref_res) else np.nan,
+                        "空頭結構狀態": row["bear_valid"],
+                        "進場日期": entry_row["date_str"],
+                        "進場點位(開盤)": round(entry_price, 2),
+                        "出場日期": exit_row["date_str"],
+                        "出場點位(收盤)": round(exit_price, 2),
+                        "持有天數": int(exit_k - entry_k + 1),
+                        "做空損益點數": pts_diff,
+                        "做空淨報酬(%)": round(net_pct, 2),
+                        "最大有利MFE(%)": round(max_fav_pts / entry_price * 100.0, 2),
+                        "最大不利MAE(%)": round(max_adv_pts / entry_price * 100.0, 2),
+                        "出場原因": exit_reason,
+                        "觸發診斷摘要": row["diag"]
+                    })
+                    k = exit_k + 1
+                else:
+                    k += 1
+
+            trades_df = pd.DataFrame(trades)
+            if trades_df.empty:
+                summary = {
+                    "回測區間": f"{s_ts.strftime('%Y-%m-%d')} ~ {e_ts.strftime('%Y-%m-%d')}",
+                    "進場分數門檻": f">= {entry_score_threshold} 分",
+                    "最長持有天數": int(hold_days),
+                    "交易次數": 0,
+                    "勝率(%)": 0.0,
+                    "累計損益點數": 0.0,
+                    "平均淨報酬(%)": 0.0,
+                    "總累計淨報酬(%)": 0.0,
+                    "盈虧比": 0.0,
+                    "最大單筆虧損(%)": 0.0
+                }
+            else:
+                rets = trades_df["做空淨報酬(%)"].astype(float)
+                wins = rets[rets > 0]
+                losses = rets[rets <= 0]
+                avg_win = float(wins.mean()) if len(wins) > 0 else 0.0
+                avg_loss = float(losses.mean()) if len(losses) > 0 else 0.0
+                payoff = round(abs(avg_win / avg_loss), 2) if avg_loss < 0 else (99.99 if avg_win > 0 else 0.0)
+                summary = {
+                    "回測區間": f"{s_ts.strftime('%Y-%m-%d')} ~ {e_ts.strftime('%Y-%m-%d')}",
+                    "進場分數門檻": f">= {entry_score_threshold} 分",
+                    "最長持有天數": int(hold_days),
+                    "交易次數": int(len(rets)),
+                    "勝率(%)": round(len(wins) / len(rets) * 100.0, 2),
+                    "累計損益點數": round(float(trades_df["做空損益點數"].sum()), 2),
+                    "平均淨報酬(%)": round(float(rets.mean()), 2),
+                    "總累計淨報酬(%)": round(float(rets.sum()), 2),
+                    "盈虧比": payoff,
+                    "最大單筆虧損(%)": round(float(rets.min()), 2)
+                }
+
+            return {
+                "status": "success",
+                "summary": summary,
+                "trades_df": trades_df,
+                "daily_scores_df": rec_df[(rec_df["date"] >= s_ts) & (rec_df["date"] <= e_ts)][["date_str", "close", "score", "light", "res_high", "bear_valid", "diag"]].rename(columns={
+                    "date_str": "日期",
+                    "close": "^TWII收盤",
+                    "score": "空方訊號總分",
+                    "light": "空方訊號燈號",
+                    "res_high": "前波反彈高點壓力價",
+                    "bear_valid": "空頭結構狀態",
+                    "diag": "診斷摘要"
+                })
+            }
+        except Exception as e:
+            return {"status": "error", "msg": f"空方訊號回測異常：{str(e)}"}
+
     @staticmethod
     def to_report_dataframe(res: Optional[Dict]) -> pd.DataFrame:
         data = res if isinstance(res, dict) and "空方訊號總分" in res else BearishSignalScorer.empty_result()
