@@ -81,6 +81,13 @@ def get_foreign_fund_flow_report():
         return {"status": "error", "msg": f"外資資金流向監控載入異常：{str(e)}"}
 
 @st.cache_data(ttl=3600, show_spinner=False)
+def get_bearish_signal_report():
+    try:
+        return core.BearishSignalScorer.evaluate(session=core.get_yf_session())
+    except Exception as e:
+        return core.BearishSignalScorer.empty_result(f"載入異常:{str(e)[:20]}")
+
+@st.cache_data(ttl=3600, show_spinner=False)
 def get_zhu_market_structure_report():
     try:
         res = core.ZhuTechnicalSystemAnalyzer.evaluate_market_structure(session=core.get_yf_session())
@@ -561,6 +568,19 @@ if selected_page == "🛡️ 跨市場波動率監控":
             st.dataframe(core.ZhuTechnicalSystemAnalyzer.to_market_report_dataframe(zhu_mkt), use_container_width=True, hide_index=True)
     except Exception as e:
         st.warning(f"⚠️ 朱氏大盤結構獨立區塊顯示異常：{str(e)}")
+
+    st.markdown("---")
+    st.subheader("📉 空方訊號評分獨立監控（0~9分制，含外資期貨與前波高點壓力）")
+    try:
+        br_res = get_bearish_signal_report()
+        bc1, bc2, bc3, bc4 = st.columns(4)
+        bc1.metric("空方訊號總分", f"{br_res['空方訊號總分']} / 9 分", delta=br_res["空方訊號燈號"], delta_color="off")
+        bc2.metric("前波高點壓力價", f"{br_res['前波高點壓力價']:,.2f}" if pd.notna(br_res["前波高點壓力價"]) else "-", delta=f"壓力區:{br_res['進入預設壓力區(1分)']}分", delta_color="off")
+        bc3.metric("外資期貨淨未平倉(口)", f"{int(br_res['外資期貨淨未平倉(口)']):+,}" if pd.notna(br_res["外資期貨淨未平倉(口)"]) else "-", delta=f"日期:{br_res['外資期貨資料日期']} | 現期貨:{br_res['外資現貨期貨同步偏空(2分)']}分", delta_color="off")
+        bc4.metric("破昨低 / OTC / 轉升", f"{br_res['跌破前一日低點(2分)']} / {br_res['OTC同步轉弱(1分)']} / {br_res['VIX或VXN重新向上(1分)']} 分", delta=br_res["空方評分診斷摘要"], delta_color="off")
+        st.dataframe(core.BearishSignalScorer.to_report_dataframe(br_res), use_container_width=True, hide_index=True)
+    except Exception as be:
+        st.warning(f"⚠️ 空方訊號評分獨立區塊顯示異常：{str(be)}")
 
 # ----------------------------------------------------
 # 頁籤 2：單檔深度解析

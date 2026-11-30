@@ -15,6 +15,7 @@ FOREIGN_FLOW_SHEET_NAME = "外資資金流向監控"
 FOREIGN_FLOW_HISTORY_FILE = "foreign_fund_flow_history.xlsx"
 SAFE_HAVEN_SHEET_NAME = "空頭避風港_方案B"
 ZHU_MARKET_SHEET_NAME = "朱氏大盤趨勢與變盤線"
+BEARISH_SIGNAL_SHEET_NAME = "空方訊號評分"
 
 
 def _calc_display_width(text) -> int:
@@ -419,7 +420,8 @@ def export_scan_reports(
     foreign_flow_df: pd.DataFrame,
     safe_haven_excel_df: pd.DataFrame,
     export_format: str = "xlsx",
-    zhu_market_df: pd.DataFrame = None
+    zhu_market_df: pd.DataFrame = None,
+    bearish_signal_df: pd.DataFrame = None
 ):
     """
     統一報表匯出介面（支援 .xlsx 與 .csv，預設 .xlsx）：
@@ -482,6 +484,12 @@ def export_scan_reports(
                         _format_main_scan_sheet(writer, ZHU_MARKET_SHEET_NAME)
                     except Exception as zme:
                         print(f"⚠️ 寫入「{ZHU_MARKET_SHEET_NAME}」工作表失敗，維持主報表匯出：{zme}")
+                if bearish_signal_df is not None and not bearish_signal_df.empty:
+                    try:
+                        bearish_signal_df.to_excel(writer, sheet_name=BEARISH_SIGNAL_SHEET_NAME, index=False)
+                        _format_main_scan_sheet(writer, BEARISH_SIGNAL_SHEET_NAME)
+                    except Exception as bse:
+                        print(f"⚠️ 寫入「{BEARISH_SIGNAL_SHEET_NAME}」工作表失敗，維持主報表匯出：{bse}")
             buffer.seek(0)
             xlsx_bytes = buffer.read()
 
@@ -565,6 +573,23 @@ def run_full_scan():
     except Exception as ze:
         zhu_market_df = core.ZhuTechnicalSystemAnalyzer.to_market_report_dataframe({"status": "error", "msg": str(ze)})
         print(f"⚠️ 朱氏大盤結構監控異常：{ze}")
+
+    print("🚀 [Step 0.7] 執行獨立空方訊號評分（0~9分，含外資期貨與前波高點壓力）...")
+    try:
+        bearish_res = core.BearishSignalScorer.evaluate(
+            session=yf_session,
+            config=CONFIG,
+            vol_res=vol_res,
+            flow_res=flow_res
+        )
+        bearish_signal_df = core.BearishSignalScorer.to_report_dataframe(bearish_res)
+        print(
+            f"📉 [空方訊號評分] {bearish_res['空方訊號總分']}/9 分【{bearish_res['空方訊號燈號']}】 | "
+            f"前波高點壓力：{bearish_res['前波高點壓力價']} | {bearish_res['空方評分診斷摘要']}"
+        )
+    except Exception as be:
+        bearish_signal_df = core.BearishSignalScorer.to_report_dataframe(core.BearishSignalScorer.empty_result("執行異常"))
+        print(f"⚠️ 空方訊號評分異常：{be}")
 
     print("🚀 [Step 1] 初始化：正在獲取台股上市櫃清單...")
     stock_dict = core.fetch_all_tw_stocks()
@@ -886,7 +911,8 @@ def run_full_scan():
         foreign_flow_df=foreign_flow_df,
         safe_haven_excel_df=safe_haven_excel_df,
         export_format=export_fmt,
-        zhu_market_df=zhu_market_df
+        zhu_market_df=zhu_market_df,
+        bearish_signal_df=bearish_signal_df
     )
 
 

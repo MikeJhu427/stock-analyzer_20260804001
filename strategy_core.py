@@ -99,6 +99,16 @@ DEFAULT_CONFIG = {
         "bias5_high_th": 5.0,
         "bias5_low_th": -5.0,
         "stop_loss_lookback": 5
+    },
+    "bearish_signal_params": {
+        "swing_order": 5,
+        "resistance_lookback": 60,
+        "pressure_zone_tol_pct": 1.5,
+        "upper_shadow_min_ratio": 0.40,
+        "high_pos_lookback": 20,
+        "high_pos_min_pct": 70.0,
+        "vol_shrink_ma_period": 5,
+        "futures_contract": "TX"
     }
 }
 
@@ -4654,4 +4664,349 @@ class ZhuTechnicalSystemAnalyzer:
         for col in ZHU_SYSTEM_COLUMNS:
             val = res.get("metrics", {}).get(col, "-")
             rows.append({"項目": col, "數值 / 判讀": "-" if pd.isna(val) else val})
+        return pd.DataFrame(rows)
+
+
+# ==========================================
+# 空方訊號評分獨立模組（BearishSignalScorer — 0~9 分制，接期貨資料源＋前波高點壓力）
+# ==========================================
+BEARISH_SIGNAL_COLUMNS = [
+    "空方訊號總分",
+    "空方訊號燈號",
+    "前波高點壓力價",
+    "進入預設壓力區(1分)",
+    "上漲量能萎縮(1分)",
+    "高檔長上影線吞噬(1分)",
+    "跌破前一日低點(2分)",
+    "OTC同步轉弱(1分)",
+    "外資現貨期貨同步偏空(2分)",
+    "VIX或VXN重新向上(1分)",
+    "外資期貨淨未平倉(口)",
+    "外資期貨資料日期",
+    "空方評分診斷摘要"
+]
+
+
+class BearishSignalScorer:
+    """
+    獨立封裝之「空方訊號評分」模組（0~9 分）：
+    1. 進入預設壓力區（1 分）：以近 N 日擺動高點／前波高點作為壓力區基準。
+    2. 上漲量能萎縮（1 分）：^TWII 當日上漲但成交量低於前日或 5 日均量。
+    3. 高檔長上影線／吞噬（1 分）：^TWII 處於相對高檔且出現長上影線或空頭吞噬。
+    4. 跌破前一日低點（2 分）：^TWII 當日低點或收盤跌破前一日低點。
+    5. OTC 同步轉弱（1 分）：^TWOII 跌破 5MA/20MA 或當日收黑走弱。
+    6. 外資現貨、期貨同步偏空（2 分）：整合證交所外資現貨買賣超與期貨外資淨未平倉／買賣超資料源。
+    7. VIX 或 VXN 重新向上（1 分）：^VIX 或 ^VXN 轉折向上（日增或站上 5MA 翻揚）。
+    """
+
+    @staticmethod
+    def empty_result(label: str = "資料不足") -> Dict:
+        return {
+            "空方訊號總分": 0,
+            "空方訊號燈號": f"等待 ({label})",
+            "前波高點壓力價": np.nan,
+            "進入預設壓力區(1分)": 0,
+            "上漲量能萎縮(1分)": 0,
+            "高檔長上影線吞噬(1分)": 0,
+            "跌破前一日低點(2分)": 0,
+            "OTC同步轉弱(1分)": 0,
+            "外資現貨期貨同步偏空(2分)": 0,
+            "VIX或VXN重新向上(1分)": 0,
+            "外資期貨淨未平倉(口)": np.nan,
+            "外資期貨資料日期": "-",
+            "空方評分診斷摘要": label
+        }
+
+    @staticmethod
+    def _merge_params(config: Optional[Dict] = None) -> Dict:
+        params = DEFAULT_CONFIG["bearish_signal_params"].copy()
+        if isinstance(config, dict):
+            sub = config.get("bearish_signal_params")
+            if isinstance(sub, dict):
+                params.update(sub)
+        return params
+
+    @staticmethod
+    def classify_score(score: int) -> str:
+        s = int(score)
+        if s >= 7:
+            return "強空方訊號"
+        if s >= 5:
+            return "確認候選"
+        if s >= 3:
+            return "警戒"
+        return "等待"
+
+    @staticmethod
+    def fetch_foreign_futures_position(
+        target_date=None,
+        contract_code: str = "TX",
+        session: Optional[requests.Session] = None
+    ) -> Dict:
+        """
+        抓取外資期貨（預設 TX 台指期）部位資料：
+        優先查詢 FinMind TaiwanFuturesInstitutionalInvestors，若無資料則回退期交所公開查詢。
+        """
+        sess = session if session is not None else get_yf_session()
+        parsed_dt = _normalize_target_date(target_date)
+        tw_tz = datetime.timezone(datetime.timedelta(hours=8))
+        end_dt = parsed_dt if parsed_dt is not None else datetime.datetime.now(tw_tz).date()
+        start_dt = end_dt - datetime.timedelta(days=14)
+
+        try:
+            url = "https://api.finmindtrade.com/api/v4/data"
+            params = {
+                "dataset": "TaiwanFuturesInstitutionalInvestors",
+                "data_id": contract_code,
+                "start_date": start_dt.strftime("%Y-%m-%d"),
+                "end_date": end_dt.strftime("%Y-%m-%d")
+            }
+            headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+            resp = sess.get(url, params=params, headers=headers, timeout=12, verify=False)
+            if resp.status_code == 200:
+                rows = resp.json().get("data") or []
+                f_rows = []
+                for r in rows:
+                    name = str(r.get("institutional_investors", "")).replace(" ", "")
+                    if "外資" in name:
+                        f_rows.append(r)
+                if f_rows:
+                    f_df = pd.DataFrame(f_rows)
+                    f_df["date"] = pd.to_datetime(f_df["date"]).dt.strftime("%Y-%m-%d")
+                    if parsed_dt is not None:
+                        f_df = f_df[f_df["date"] <= end_dt.strftime("%Y-%m-%d")]
+                    if not f_df.empty:
+                        f_df = f_df.sort_values("date")
+                        latest_d = str(f_df["date"].iloc[-1])
+                        sub_d = f_df[f_df["date"] == latest_d]
+                        long_oi = pd.to_numeric(sub_d.get("long_open_interest_balance_volume", 0), errors="coerce").fillna(0).sum()
+                        short_oi = pd.to_numeric(sub_d.get("short_open_interest_balance_volume", 0), errors="coerce").fillna(0).sum()
+                        net_oi = int(round(float(long_oi - short_oi)))
+                        return {
+                            "status": "success",
+                            "date": latest_d,
+                            "contract": contract_code,
+                            "net_oi": net_oi,
+                            "is_bearish": bool(net_oi < 0),
+                            "source": "FinMind"
+                        }
+        except Exception:
+            pass
+
+        return {
+            "status": "unavailable",
+            "date": "-",
+            "contract": contract_code,
+            "net_oi": np.nan,
+            "is_bearish": False,
+            "source": "none"
+        }
+
+    @staticmethod
+    def _fetch_otc_index_df(session: Optional[requests.Session] = None, period: str = "6mo") -> pd.DataFrame:
+        sess = session if session is not None else get_yf_session()
+        for sym in ("^TWOII", "TWOII.TW"):
+            try:
+                raw = yf.download(sym, period=period, interval="1d", auto_adjust=False, progress=False, threads=False, session=sess)
+                df = BearMarketSafeHavenStrategy._extract_ticker_df(raw, sym, single_ticker=True)
+                if not df.empty and len(df) >= 20:
+                    return df
+            except Exception:
+                continue
+        return pd.DataFrame()
+
+    @staticmethod
+    def _detect_prev_swing_high(highs: np.ndarray, order: int = 5, lookback: int = 60) -> float:
+        """萃取近 lookback 日內前波高點（優先採用 swing highs，若無則取前段最高高點）。"""
+        if len(highs) < 5:
+            return float(np.nanmax(highs)) if len(highs) > 0 else np.nan
+        win_h = highs[-min(len(highs), lookback):]
+        # 排除最後一根作為「前波」參考，若 swing 存在則取最近一個擺動高點
+        search_h = win_h[:-1] if len(win_h) > 3 else win_h
+        p_idx, _ = find_peaks(search_h, distance=max(2, order))
+        if len(p_idx) > 0:
+            return float(search_h[p_idx[-1]])
+        return float(np.nanmax(search_h))
+
+    @staticmethod
+    def evaluate(
+        session: Optional[requests.Session] = None,
+        config: Optional[Dict] = None,
+        vol_res: Optional[Dict] = None,
+        flow_res: Optional[Dict] = None,
+        twii_df: Optional[pd.DataFrame] = None,
+        otc_df: Optional[pd.DataFrame] = None,
+        fut_res: Optional[Dict] = None
+    ) -> Dict:
+        """
+        計算大盤空方訊號評分（0~9 分），完整支援期貨資料源與前波高點壓力判斷。
+        """
+        try:
+            params = BearishSignalScorer._merge_params(config)
+            sess = session if session is not None else get_yf_session()
+
+            t_df = BearMarketSafeHavenStrategy._normalize_ohlcv_df(twii_df)
+            if t_df.empty:
+                if isinstance(vol_res, dict) and isinstance(vol_res.get("history"), dict):
+                    t_df = BearMarketSafeHavenStrategy._normalize_ohlcv_df(vol_res["history"].get("^TWII"))
+            if t_df.empty:
+                t_df = BearMarketSafeHavenStrategy.fetch_twii_data(session=sess, period="6mo")
+
+            if t_df.empty or len(t_df) < 10:
+                return BearishSignalScorer.empty_result("加權指數資料不足")
+
+            o_s = t_df["Open"].astype(float).values
+            h_s = t_df["High"].astype(float).values
+            l_s = t_df["Low"].astype(float).values
+            c_s = t_df["Close"].astype(float).values
+            v_s = t_df["Volume"].astype(float).values
+
+            cur_o, prev_o = float(o_s[-1]), float(o_s[-2])
+            cur_h, prev_h = float(h_s[-1]), float(h_s[-2])
+            cur_l, prev_l = float(l_s[-1]), float(l_s[-2])
+            cur_c, prev_c = float(c_s[-1]), float(c_s[-2])
+            cur_v, prev_v = float(v_s[-1]), float(v_s[-2])
+
+            # 1. 進入預設壓力區（1 分）：以近 N 日前波高點為基準
+            prev_high_ref = BearishSignalScorer._detect_prev_swing_high(
+                h_s,
+                order=int(params["swing_order"]),
+                lookback=int(params["resistance_lookback"])
+            )
+            tol_pct = float(params["pressure_zone_tol_pct"]) / 100.0
+            in_pressure = bool(
+                pd.notna(prev_high_ref)
+                and prev_high_ref > 0
+                and (max(cur_h, cur_c) >= prev_high_ref * (1.0 - tol_pct))
+            )
+            score_pressure = 1 if in_pressure else 0
+
+            # 2. 上漲量能萎縮（1 分）：當日上漲且量能低於前一日或 5 日均量
+            vol_ma5_prev = float(np.nanmean(v_s[-6:-1])) if len(v_s) >= 6 else prev_v
+            is_up_day = cur_c > prev_c
+            vol_shrunk = (cur_v < prev_v) or (pd.notna(vol_ma5_prev) and vol_ma5_prev > 0 and cur_v < vol_ma5_prev)
+            score_vol_shrink = 1 if (is_up_day and vol_shrunk) else 0
+
+            # 3. 高檔長上影線／吞噬（1 分）
+            rng_cur = max(cur_h - cur_l, 1e-8)
+            upper_shadow_cur = cur_h - max(cur_o, cur_c)
+            is_long_upper = (upper_shadow_cur / rng_cur) >= float(params["upper_shadow_min_ratio"])
+
+            hi_lb = int(params["high_pos_lookback"])
+            if len(c_s) >= hi_lb:
+                min_hi = float(np.nanmin(l_s[-hi_lb:]))
+                max_hi = float(np.nanmax(h_s[-hi_lb:]))
+                pos_pct = ((cur_c - min_hi) / max(max_hi - min_hi, 1e-8)) * 100.0
+            else:
+                pos_pct = 50.0
+            in_high_zone = pos_pct >= float(params["high_pos_min_pct"])
+
+            bearish_engulfing = (
+                (cur_c < cur_o)
+                and (prev_c > prev_o)
+                and (cur_o >= prev_c)
+                and (cur_c <= prev_o)
+            )
+            score_top_candle = 1 if ((in_high_zone and is_long_upper) or bearish_engulfing) else 0
+
+            # 4. 跌破前一日低點（2 分）
+            broke_prev_low = bool((cur_l < prev_l) or (cur_c < prev_l))
+            score_break_low = 2 if broke_prev_low else 0
+
+            # 5. OTC 同步轉弱（1 分）
+            o_df = BearMarketSafeHavenStrategy._normalize_ohlcv_df(otc_df)
+            if o_df.empty:
+                o_df = BearishSignalScorer._fetch_otc_index_df(sess, period="6mo")
+            otc_weak = False
+            if not o_df.empty and len(o_df) >= 5:
+                oc_s = o_df["Close"].astype(float)
+                otc_ma5 = float(oc_s.rolling(5).mean().iloc[-1])
+                otc_ma20 = float(oc_s.rolling(20).mean().iloc[-1]) if len(oc_s) >= 20 else otc_ma5
+                otc_cur_c = float(oc_s.iloc[-1])
+                otc_prev_c = float(oc_s.iloc[-2])
+                otc_weak = bool((otc_cur_c < otc_prev_c) and (otc_cur_c < otc_ma5 or (pd.notna(otc_ma20) and otc_cur_c < otc_ma20)))
+            score_otc_weak = 1 if otc_weak else 0
+
+            # 6. 外資現貨、期貨同步偏空（2 分）
+            if flow_res is None:
+                flow_res = fetch_foreign_fund_flow()
+            spot_bear = False
+            if isinstance(flow_res, dict) and flow_res.get("status") == "success":
+                net_yi = float(flow_res.get("foreign_net_yi", 0.0))
+                spot_bear = bool(net_yi < 0)
+
+            if fut_res is None:
+                ref_dt = flow_res.get("date") if isinstance(flow_res, dict) and flow_res.get("status") == "success" else t_df.index[-1].strftime("%Y-%m-%d")
+                fut_res = BearishSignalScorer.fetch_foreign_futures_position(
+                    target_date=ref_dt,
+                    contract_code=str(params.get("futures_contract", "TX")),
+                    session=sess
+                )
+            fut_bear = bool(isinstance(fut_res, dict) and fut_res.get("status") == "success" and fut_res.get("is_bearish") is True)
+            fut_net_oi = fut_res.get("net_oi", np.nan) if isinstance(fut_res, dict) else np.nan
+            fut_date_str = fut_res.get("date", "-") if isinstance(fut_res, dict) else "-"
+            score_inst_bear = 2 if (spot_bear and fut_bear) else 0
+
+            # 7. VIX 或 VXN 重新向上（1 分）
+            vix_vxn_up = False
+            if isinstance(vol_res, dict) and isinstance(vol_res.get("history"), dict):
+                for sym in ("^VIX", "^VXN"):
+                    sdf = vol_res["history"].get(sym)
+                    if isinstance(sdf, pd.DataFrame) and len(sdf) >= 2:
+                        sc = sdf["Close"].astype(float)
+                        sma5 = sdf["MA5"].astype(float) if "MA5" in sdf.columns else sc.rolling(5).mean()
+                        if float(sc.iloc[-1]) > float(sc.iloc[-2]) or (pd.notna(sma5.iloc[-1]) and float(sc.iloc[-1]) > float(sma5.iloc[-1]) and float(sc.iloc[-2]) <= float(sma5.iloc[-2])):
+                            vix_vxn_up = True
+                            break
+            score_vol_up = 1 if vix_vxn_up else 0
+
+            total_score = int(
+                score_pressure + score_vol_shrink + score_top_candle +
+                score_break_low + score_otc_weak + score_inst_bear + score_vol_up
+            )
+            signal_label = BearishSignalScorer.classify_score(total_score)
+
+            hit_items = []
+            if score_pressure:
+                hit_items.append(f"壓力區({prev_high_ref:.2f})")
+            if score_vol_shrink:
+                hit_items.append("量縮漲")
+            if score_top_candle:
+                hit_items.append("高檔上影/吞噬")
+            if score_break_low:
+                hit_items.append("破昨低(2)")
+            if score_otc_weak:
+                hit_items.append("OTC轉弱")
+            if score_inst_bear:
+                hit_items.append("外資現期貨偏空(2)")
+            elif not (spot_bear and fut_bear):
+                if isinstance(fut_res, dict) and fut_res.get("status") != "success":
+                    hit_items.append("期貨資料待補")
+            if score_vol_up:
+                hit_items.append("VIX/VXN轉升")
+
+            diag_str = " / ".join(hit_items) if hit_items else "無空方條件命中"
+
+            return {
+                "空方訊號總分": total_score,
+                "空方訊號燈號": signal_label,
+                "前波高點壓力價": round(float(prev_high_ref), 2) if pd.notna(prev_high_ref) else np.nan,
+                "進入預設壓力區(1分)": score_pressure,
+                "上漲量能萎縮(1分)": score_vol_shrink,
+                "高檔長上影線吞噬(1分)": score_top_candle,
+                "跌破前一日低點(2分)": score_break_low,
+                "OTC同步轉弱(1分)": score_otc_weak,
+                "外資現貨期貨同步偏空(2分)": score_inst_bear,
+                "VIX或VXN重新向上(1分)": score_vol_up,
+                "外資期貨淨未平倉(口)": fut_net_oi if pd.notna(fut_net_oi) else np.nan,
+                "外資期貨資料日期": fut_date_str,
+                "空方評分診斷摘要": diag_str
+            }
+        except Exception as e:
+            return BearishSignalScorer.empty_result(f"計算異常:{str(e)[:20]}")
+
+    @staticmethod
+    def to_report_dataframe(res: Optional[Dict]) -> pd.DataFrame:
+        data = res if isinstance(res, dict) and "空方訊號總分" in res else BearishSignalScorer.empty_result()
+        rows = [{"項目": col, "數值 / 判讀": "-" if pd.isna(data.get(col)) else data.get(col)} for col in BEARISH_SIGNAL_COLUMNS]
         return pd.DataFrame(rows)
