@@ -603,7 +603,26 @@ if selected_page == "🛡️ 跨市場波動率監控":
             with bt_c5:
                 bt_exit_score = st.number_input("轉弱平倉分數(<)", min_value=0, max_value=8, value=3, step=1, key="bearish_bt_exit_score")
 
-            bt_use_ew = st.checkbox("納入三項急跌前兆加分（均線跌破＋量價背離＋波動率壓縮突破，滿分12分，建議門檻>=6分）", value=False, key="bearish_bt_use_ew")
+            bt_m1, bt_m2 = st.columns([2, 1])
+            with bt_m1:
+                bt_score_mode = st.radio(
+                    "進場評分模式",
+                    ["原版分數門檻 (0~9分)", "含前兆強化分數門檻 (0~12分)", "雙條件同時滿足 (原版分數 且 含前兆分數)"],
+                    index=2,
+                    horizontal=True,
+                    key="bearish_bt_score_mode"
+                )
+            with bt_m2:
+                bt_enh_entry_score = st.number_input(
+                    "含前兆進場最低分數 (雙條件用)",
+                    min_value=1,
+                    max_value=12,
+                    value=7,
+                    step=1,
+                    disabled=(bt_score_mode != "雙條件同時滿足 (原版分數 且 含前兆分數)"),
+                    key="bearish_bt_enh_entry_score"
+                )
+
             if st.button("🚀 執行加權指數空方訊號回測", type="primary", key="run_bearish_bt_btn"):
                 with st.spinner("⏳ 正在下載加權指數與總經籌碼歷史資料進行逐日回測..."):
                     bt_res = core.BearishSignalScorer.backtest(
@@ -612,7 +631,9 @@ if selected_page == "🛡️ 跨市場波動率監控":
                         entry_score_threshold=int(bt_entry_score),
                         hold_days=int(bt_hold_days),
                         exit_score_below=int(bt_exit_score),
-                        use_early_warnings=bool(bt_use_ew),
+                        use_early_warnings=(bt_score_mode == "含前兆強化分數門檻 (0~12分)"),
+                        dual_condition_mode=(bt_score_mode == "雙條件同時滿足 (原版分數 且 含前兆分數)"),
+                        enhanced_entry_threshold=int(bt_enh_entry_score),
                         session=core.get_yf_session()
                     )
                     st.session_state.bearish_bt_res = bt_res
@@ -651,7 +672,7 @@ if selected_page == "🛡️ 跨市場波動率監控":
                             key="dl_bearish_bt_xlsx"
                         )
                     else:
-                        st.info(f"在 {sm['回測區間']} 期間內，無符合「空方分數 >= {bt_entry_score} 分且空頭結構成立」之進場訊號。")
+                        st.info(f"在 {sm['回測區間']} 期間內，無符合「{sm['進場分數門檻']} 且空頭結構成立」之進場訊號。")
     except Exception as be:
         st.warning(f"⚠️ 空方訊號評分獨立區塊顯示異常：{str(be)}")
 

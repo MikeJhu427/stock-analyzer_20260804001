@@ -5384,6 +5384,8 @@ class BearishSignalScorer:
         exit_score_below: int = 3,
         round_trip_cost: float = 0.002,
         use_early_warnings: bool = False,
+        dual_condition_mode: bool = False,
+        enhanced_entry_threshold: int = 7,
         session: Optional[requests.Session] = None,
         config: Optional[Dict] = None
     ) -> Dict:
@@ -5536,7 +5538,7 @@ class BearishSignalScorer:
                     "high_status": ev["前波高點狀態"],
                     "bear_valid": ev["目前空頭結構是否仍然成立"],
                     "ew_diag": ev["空方預警明細"],
-                    "diag": f"{ev['空方評分診斷摘要']} | 前兆:{ev['空方預警明細']}" if use_early_warnings else ev["空方評分診斷摘要"]
+                    "diag": f"{ev['空方評分診斷摘要']} | 前兆:{ev['空方預警明細']}" if (use_early_warnings or dual_condition_mode) else ev["空方評分診斷摘要"]
                 })
 
             if not daily_records:
@@ -5556,7 +5558,11 @@ class BearishSignalScorer:
                     break
 
                 struct_ok = not str(row["bear_valid"]).startswith("❌")
-                if row["score"] >= int(entry_score_threshold) and struct_ok:
+                if dual_condition_mode:
+                    entry_cond = (int(row["raw_score"]) >= int(entry_score_threshold)) and (int(row["enh_score"]) >= int(enhanced_entry_threshold))
+                else:
+                    entry_cond = int(row["score"]) >= int(entry_score_threshold)
+                if entry_cond and struct_ok:
                     entry_k = k + 1
                     entry_row = rec_df.iloc[entry_k]
                     entry_price = float(entry_row["open"])
@@ -5582,8 +5588,9 @@ class BearishSignalScorer:
                             exit_reason = "結構失效停損(突破前波高點)"
                             break
 
-                        # 2. 空方訊號轉弱停利（進場次日起分數跌破 exit_score_below）
-                        if j > entry_k and int(cur_r["score"]) < int(exit_score_below):
+                        # 2. 空方訊號轉弱停利（進場次日起分數跌破 exit_score_below；雙條件模式以原版分數為準）
+                        check_exit_score = int(cur_r["raw_score"]) if dual_condition_mode else int(cur_r["score"])
+                        if j > entry_k and check_exit_score < int(exit_score_below):
                             exit_k = j
                             exit_reason = f"訊號轉弱平倉(<{exit_score_below}分)"
                             break
@@ -5595,10 +5602,12 @@ class BearishSignalScorer:
                     net_pct = gross_pct - (float(round_trip_cost) * 100.0)
                     pts_diff = round(entry_price - exit_price, 2)
 
+                    sig_score_disp = f"{int(row['raw_score'])} / 含前兆:{int(row['enh_score'])}" if dual_condition_mode else int(row["score"])
+                    sig_light_disp = f"{BearishSignalScorer.classify_score(int(row['raw_score']))} / {BearishSignalScorer.classify_enhanced_score(int(row['enh_score']))}" if dual_condition_mode else row["light"]
                     trades.append({
                         "訊號日期": row["date_str"],
-                        "訊號空方分數": int(row["score"]),
-                        "訊號燈號": row["light"],
+                        "訊號空方分數": sig_score_disp,
+                        "訊號燈號": sig_light_disp,
                         "前波反彈高點": round(ref_res, 2) if pd.notna(ref_res) else np.nan,
                         "空頭結構狀態": row["bear_valid"],
                         "進場日期": entry_row["date_str"],
@@ -5621,7 +5630,7 @@ class BearishSignalScorer:
             if trades_df.empty:
                 summary = {
                     "回測區間": f"{s_ts.strftime('%Y-%m-%d')} ~ {e_ts.strftime('%Y-%m-%d')}",
-                    "進場分數門檻": f">= {entry_score_threshold} 分",
+                    "進場分數門檻": (f"原版 >= {entry_score_threshold} 分 且 含前兆 >= {enhanced_entry_threshold} 分" if dual_condition_mode else f">= {entry_score_threshold} 分"),
                     "最長持有天數": int(hold_days),
                     "交易次數": 0,
                     "勝率(%)": 0.0,
@@ -5640,7 +5649,7 @@ class BearishSignalScorer:
                 payoff = round(abs(avg_win / avg_loss), 2) if avg_loss < 0 else (99.99 if avg_win > 0 else 0.0)
                 summary = {
                     "回測區間": f"{s_ts.strftime('%Y-%m-%d')} ~ {e_ts.strftime('%Y-%m-%d')}",
-                    "進場分數門檻": f">= {entry_score_threshold} 分",
+                    "進場分數門檻": (f"原版 >= {entry_score_threshold} 分 且 含前兆 >= {enhanced_entry_threshold} 分" if dual_condition_mode else f">= {entry_score_threshold} 分"),
                     "最長持有天數": int(hold_days),
                     "交易次數": int(len(rets)),
                     "勝率(%)": round(len(wins) / len(rets) * 100.0, 2),
@@ -5655,10 +5664,11 @@ class BearishSignalScorer:
                 "status": "success",
                 "summary": summary,
                 "trades_df": trades_df,
-                "daily_scores_df": rec_df[(rec_df["date"] >= s_ts) & (rec_df["date"] <= e_ts)][["date_str", "close", "score", "light", "res_high", "bear_valid", "diag"]].rename(columns={
+                "daily_scores_df": rec_df[(rec_df["date"] >= s_ts) & (rec_df["date"] <= e_ts)][["date_str", "close", "raw_score", "enh_score", "light", "res_high", "bear_valid", "diag"]].rename(columns={
                     "date_str": "日期",
                     "close": "^TWII收盤",
-                    "score": "空方訊號總分",
+                    "raw_score": "空方訊號總分(原版)",
+                    "enh_score": "強化空方預警總分(含前兆)",
                     "light": "空方訊號燈號",
                     "res_high": "前波反彈高點壓力價",
                     "bear_valid": "空頭結構狀態",
