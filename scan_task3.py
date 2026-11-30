@@ -585,7 +585,8 @@ def run_full_scan():
         bearish_signal_df = core.BearishSignalScorer.to_report_dataframe(bearish_res)
         print(
             f"📉 [空方訊號評分] {bearish_res['空方訊號總分']}/9 分【{bearish_res['空方訊號燈號']}】 | "
-            f"前波高點壓力：{bearish_res['前波高點壓力價']} | {bearish_res['空方評分診斷摘要']}"
+            f"前波反彈高點壓力：{bearish_res['前波反彈高點壓力價']} ({bearish_res['前波高點狀態']}) | "
+            f"空頭結構：{bearish_res['目前空頭結構是否仍然成立']} | {bearish_res['空方評分診斷摘要']}"
         )
     except Exception as be:
         bearish_signal_df = core.BearishSignalScorer.to_report_dataframe(core.BearishSignalScorer.empty_result("執行異常"))

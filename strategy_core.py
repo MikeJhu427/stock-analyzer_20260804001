@@ -102,7 +102,10 @@ DEFAULT_CONFIG = {
     },
     "bearish_signal_params": {
         "swing_order": 5,
-        "resistance_lookback": 60,
+        "resistance_lookback": 80,
+        "rebound_pullback_tol_pct": 0.5,
+        "breakout_consec_days": 2,
+        "breakout_vol_mult": 1.3,
         "pressure_zone_tol_pct": 1.5,
         "upper_shadow_min_ratio": 0.40,
         "high_pos_lookback": 20,
@@ -4668,12 +4671,14 @@ class ZhuTechnicalSystemAnalyzer:
 
 
 # ==========================================
-# 空方訊號評分獨立模組（BearishSignalScorer — 0~9 分制，接期貨資料源＋前波高點壓力）
+# 空方訊號評分獨立模組（BearishSignalScorer — 0~9 分制，前波反彈結構＋有效突破確認＋空頭結構狀態）
 # ==========================================
 BEARISH_SIGNAL_COLUMNS = [
     "空方訊號總分",
     "空方訊號燈號",
-    "前波高點壓力價",
+    "前波反彈高點壓力價",
+    "前波高點狀態",
+    "目前空頭結構是否仍然成立",
     "進入預設壓力區(1分)",
     "上漲量能萎縮(1分)",
     "高檔長上影線吞噬(1分)",
@@ -4690,13 +4695,11 @@ BEARISH_SIGNAL_COLUMNS = [
 class BearishSignalScorer:
     """
     獨立封裝之「空方訊號評分」模組（0~9 分）：
-    1. 進入預設壓力區（1 分）：以近 N 日擺動高點／前波高點作為壓力區基準。
-    2. 上漲量能萎縮（1 分）：^TWII 當日上漲但成交量低於前日或 5 日均量。
-    3. 高檔長上影線／吞噬（1 分）：^TWII 處於相對高檔且出現長上影線或空頭吞噬。
-    4. 跌破前一日低點（2 分）：^TWII 當日低點或收盤跌破前一日低點。
-    5. OTC 同步轉弱（1 分）：^TWOII 跌破 5MA/20MA 或當日收黑走弱。
-    6. 外資現貨、期貨同步偏空（2 分）：整合證交所外資現貨買賣超與期貨外資淨未平倉／買賣超資料源。
-    7. VIX 或 VXN 重新向上（1 分）：^VIX 或 ^VXN 轉折向上（日增或站上 5MA 翻揚）。
+    1. 前波反彈高點結構：找前波下跌局部低點 -> 低點後反彈最高點 -> 后续回檔確認成立；
+       若收盤連續 2 日站上或單日帶量有效突破，該高點標記為失效並自動尋找下一個尚未突破的前波反彈高點。
+    2. 壓力區評分處理：接近有效前波反彈高點（且未突破失效）得 1 分；突破前波反彈高點則原壓力分數歸零；
+       突破後回測不破標記支撐轉換；形成下一個前波反彈高點則更新壓力價。
+    3. 目前空頭結構是否仍然成立：評估反彈高點與波段低點是否呈現頭頭低／底底低（或高點墊高、低點墊高則空頭結構失效）。
     """
 
     @staticmethod
@@ -4704,7 +4707,9 @@ class BearishSignalScorer:
         return {
             "空方訊號總分": 0,
             "空方訊號燈號": f"等待 ({label})",
-            "前波高點壓力價": np.nan,
+            "前波反彈高點壓力價": np.nan,
+            "前波高點狀態": label,
+            "目前空頭結構是否仍然成立": "資料不足",
             "進入預設壓力區(1分)": 0,
             "上漲量能萎縮(1分)": 0,
             "高檔長上影線吞噬(1分)": 0,
@@ -4745,7 +4750,7 @@ class BearishSignalScorer:
     ) -> Dict:
         """
         抓取外資期貨（預設 TX 台指期）部位資料：
-        優先查詢 FinMind TaiwanFuturesInstitutionalInvestors，若無資料則回退期交所公開查詢。
+        優先查詢 FinMind TaiwanFuturesInstitutionalInvestors。
         """
         sess = session if session is not None else get_yf_session()
         parsed_dt = _normalize_target_date(target_date)
@@ -4816,17 +4821,175 @@ class BearishSignalScorer:
         return pd.DataFrame()
 
     @staticmethod
-    def _detect_prev_swing_high(highs: np.ndarray, order: int = 5, lookback: int = 60) -> float:
-        """萃取近 lookback 日內前波高點（優先採用 swing highs，若無則取前段最高高點）。"""
-        if len(highs) < 5:
-            return float(np.nanmax(highs)) if len(highs) > 0 else np.nan
-        win_h = highs[-min(len(highs), lookback):]
-        # 排除最後一根作為「前波」參考，若 swing 存在則取最近一個擺動高點
-        search_h = win_h[:-1] if len(win_h) > 3 else win_h
-        p_idx, _ = find_peaks(search_h, distance=max(2, order))
-        if len(p_idx) > 0:
-            return float(search_h[p_idx[-1]])
-        return float(np.nanmax(search_h))
+    def _analyze_rebound_structure(
+        highs: np.ndarray,
+        lows: np.ndarray,
+        closes: np.ndarray,
+        vols: np.ndarray,
+        params: Dict
+    ) -> Dict:
+        """
+        建立前波反彈高點結構與空頭結構判定：
+        1. 找前波下跌局部低點 -> 低點後反彈最高點 -> 后续回檔確認成立。
+        2. 檢核後續是否出現「連續 2 日收盤站上」或「單日帶量有效突破」（量 >= vol_ma5 * mult 且收盤 > 高點）；
+           若已有效突破則標記失效，並自動尋找下一個尚未突破的前波反彈高點；若突破後回測不破則標記支撐轉換。
+        3. 評估目前空頭結構是否仍然成立（反彈高點與低點是否呈現頭頭低/底底低，或高點墊高、低點墊高則轉為不成立）。
+        """
+        n = len(closes)
+        if n < 8:
+            return {
+                "active_high": np.nan,
+                "high_status": "資料不足",
+                "bear_struct_valid": "資料不足",
+                "support_converted": False
+            }
+
+        order = max(2, int(params.get("swing_order", 5)))
+        lookback = min(n, max(20, int(params.get("resistance_lookback", 80))))
+        pullback_tol = 1.0 - float(params.get("rebound_pullback_tol_pct", 0.5)) / 100.0
+        consec_req = max(2, int(params.get("breakout_consec_days", 2)))
+        vol_mult_req = float(params.get("breakout_vol_mult", 1.3))
+
+        start_idx = n - lookback
+        w_h = highs[start_idx:]
+        w_l = lows[start_idx:]
+        w_c = closes[start_idx:]
+        w_v = vols[start_idx:]
+        vol_ma5_s = pd.Series(w_v).rolling(5, min_periods=1).mean().values
+
+        # 1. 找出前波下跌局部低點（含 swing lows 與滾動區間低點）
+        low_peaks, _ = find_peaks(-w_l, distance=max(2, order))
+        candidate_lows = list(low_peaks)
+        if not candidate_lows:
+            # 備援：以每段區間最低點作為局部低點
+            step = max(4, order)
+            for idx in range(1, len(w_l) - 2, step):
+                seg_end = min(len(w_l) - 1, idx + step)
+                if w_l[idx] <= np.min(w_l[max(0, idx - 1):seg_end]):
+                    candidate_lows.append(idx)
+
+        confirmed_rebounds = []
+        for l_pos in candidate_lows:
+            if l_pos >= len(w_h) - 2:
+                continue
+            # 2. 找出低點之後的反彈最高點
+            after_h = w_h[l_pos + 1:]
+            rel_peak_idx = int(np.argmax(after_h))
+            peak_pos = l_pos + 1 + rel_peak_idx
+            peak_price = float(w_h[peak_pos])
+
+            # 3. 等待後續回檔，確認反彈高點成立
+            if peak_pos >= len(w_l) - 1:
+                continue
+            after_l = w_l[peak_pos + 1:]
+            after_c = w_c[peak_pos + 1:]
+            if float(np.min(after_l)) < peak_price * pullback_tol or float(np.min(after_c)) < peak_price * pullback_tol:
+                confirmed_rebounds.append({
+                    "low_pos": l_pos,
+                    "low_price": float(w_l[l_pos]),
+                    "peak_pos": peak_pos,
+                    "peak_price": peak_price
+                })
+
+        # 去重相近反彈高點
+        dedup_rebounds = []
+        for rb in confirmed_rebounds:
+            if not dedup_rebounds or abs(rb["peak_price"] - dedup_rebounds[-1]["peak_price"]) / max(rb["peak_price"], 1e-8) > 0.003:
+                dedup_rebounds.append(rb)
+            else:
+                dedup_rebounds[-1] = rb
+
+        # 4 & 5. 檢查各前波反彈高點是否被有效突破（連續2日收盤站上 或 單日帶量有效突破），找下一個尚未突破者
+        active_rb = None
+        last_broken_rb = None
+        consec_above = 0
+
+        for rb in dedup_rebounds:
+            p_pos = rb["peak_pos"]
+            p_val = rb["peak_price"]
+            broken = False
+            c_above = 0
+
+            for j in range(p_pos + 1, len(w_c)):
+                c_j = float(w_c[j])
+                v_j = float(w_v[j])
+                v_ref = float(vol_ma5_s[j - 1]) if j > 0 else float(vol_ma5_s[j])
+
+                if c_j > p_val:
+                    c_above += 1
+                else:
+                    c_above = 0
+
+                single_vol_break = (c_j > p_val) and (v_ref > 0) and (v_j >= v_ref * vol_mult_req)
+                if c_above >= consec_req or single_vol_break:
+                    broken = True
+                    break
+
+            if not broken:
+                active_rb = rb
+                break
+            else:
+                last_broken_rb = rb
+
+        support_converted = False
+        if active_rb is not None:
+            active_high = float(active_rb["peak_price"])
+            if last_broken_rb is not None:
+                high_status = f"有效前波高點(前高{last_broken_rb['peak_price']:.2f}已突破轉下一高點)"
+            else:
+                high_status = "有效前波反彈高點"
+        else:
+            # 所有已確認前波反彈高點皆已被有效突破，改抓近區間最高點作為下一潛在參考
+            fallback_h = float(np.nanmax(w_h[1:])) if len(w_h) > 1 else float(w_h[-1])
+            active_high = fallback_h
+            if last_broken_rb is not None:
+                broken_val = float(last_broken_rb["peak_price"])
+                # 檢查突破後回測是否守住原高點轉支撐
+                post_c = w_c[last_broken_rb["peak_pos"] + 1:]
+                post_l = w_l[last_broken_rb["peak_pos"] + 1:]
+                if len(post_c) > 0 and float(np.min(post_l)) >= broken_val * 0.995 and float(post_c[-1]) >= broken_val:
+                    support_converted = True
+                    high_status = f"突破後回測不破(支撐轉換{broken_val:.2f})"
+                else:
+                    high_status = f"前波高點已突破失效({broken_val:.2f})，尋下一高點"
+            else:
+                high_status = "尚無已回檔確認前波高點"
+
+        # 評估「目前空頭結構是否仍然成立」
+        if len(dedup_rebounds) >= 2:
+            r1, r2 = dedup_rebounds[-2], dedup_rebounds[-1]
+            lower_highs = r2["peak_price"] < r1["peak_price"]
+            lower_lows = r2["low_price"] < r1["low_price"]
+            higher_highs = r2["peak_price"] > r1["peak_price"]
+            higher_lows = r2["low_price"] > r1["low_price"]
+
+            if higher_highs and higher_lows and (active_rb is None):
+                bear_struct_valid = "❌ 不成立(高點低點雙墊高)"
+            elif lower_highs and lower_lows:
+                bear_struct_valid = "✅ 成立(頭頭低/底底低)"
+            elif lower_highs:
+                bear_struct_valid = "⚠️ 偏空成立(反彈高點降低)"
+            elif higher_highs and higher_lows:
+                bear_struct_valid = "⚠️ 轉折觀察(高點低點墊高)"
+            else:
+                bear_struct_valid = "🟡 震盪結構(待確認)"
+        elif len(dedup_rebounds) == 1:
+            r1 = dedup_rebounds[0]
+            if float(w_c[-1]) < r1["peak_price"] and float(np.min(w_l[-5:])) <= r1["low_price"] * 1.01:
+                bear_struct_valid = "✅ 成立(反彈受壓回測低點)"
+            elif active_rb is None and float(w_c[-1]) > r1["peak_price"]:
+                bear_struct_valid = "❌ 不成立(有效突破前高)"
+            else:
+                bear_struct_valid = "🟡 反彈測試中"
+        else:
+            bear_struct_valid = "🟡 結構待確認"
+
+        return {
+            "active_high": active_high,
+            "high_status": high_status,
+            "bear_struct_valid": bear_struct_valid,
+            "support_converted": support_converted
+        }
 
     @staticmethod
     def evaluate(
@@ -4839,7 +5002,10 @@ class BearishSignalScorer:
         fut_res: Optional[Dict] = None
     ) -> Dict:
         """
-        計算大盤空方訊號評分（0~9 分），完整支援期貨資料源與前波高點壓力判斷。
+        計算大盤空方訊號評分（0~9 分），完整支援：
+        - 前波反彈高點結構與有效突破失效／下一高點遞補
+        - 突破前波反彈高點時原壓力分數歸零；回測不破標記支撐轉換
+        - 「目前空頭結構是否仍然成立」獨立欄位
         """
         try:
             params = BearishSignalScorer._merge_params(config)
@@ -4867,22 +5033,47 @@ class BearishSignalScorer:
             cur_c, prev_c = float(c_s[-1]), float(c_s[-2])
             cur_v, prev_v = float(v_s[-1]), float(v_s[-2])
 
-            # 1. 進入預設壓力區（1 分）：以近 N 日前波高點為基準
-            prev_high_ref = BearishSignalScorer._detect_prev_swing_high(
-                h_s,
-                order=int(params["swing_order"]),
-                lookback=int(params["resistance_lookback"])
-            )
-            tol_pct = float(params["pressure_zone_tol_pct"]) / 100.0
-            in_pressure = bool(
+            # 1. 前波反彈高點結構與壓力區評分（1 分）
+            struct_info = BearishSignalScorer._analyze_rebound_structure(h_s, l_s, c_s, v_s, params)
+            prev_high_ref = struct_info["active_high"]
+            high_status = struct_info["high_status"]
+            bear_struct_valid = struct_info["bear_struct_valid"]
+            support_converted = bool(struct_info["support_converted"])
+
+            vol_ma5_prev = float(np.nanmean(v_s[-6:-1])) if len(v_s) >= 6 else prev_v
+            consec_req = max(2, int(params.get("breakout_consec_days", 2)))
+            vol_mult_req = float(params.get("breakout_vol_mult", 1.3))
+            consec_c_above = 0
+            for idx_k in range(len(c_s) - 1, max(-1, len(c_s) - 1 - consec_req), -1):
+                if pd.notna(prev_high_ref) and prev_high_ref > 0 and float(c_s[idx_k]) > prev_high_ref:
+                    consec_c_above += 1
+                else:
+                    break
+            broke_out_high = bool(
                 pd.notna(prev_high_ref)
+                and prev_high_ref > 0
+                and (
+                    (consec_c_above >= consec_req)
+                    or ((cur_c > prev_high_ref) and (vol_ma5_prev > 0) and (cur_v >= vol_ma5_prev * vol_mult_req))
+                )
+            )
+
+            tol_pct = float(params["pressure_zone_tol_pct"]) / 100.0
+            near_valid_high = bool(
+                (not broke_out_high)
+                and pd.notna(prev_high_ref)
                 and prev_high_ref > 0
                 and (max(cur_h, cur_c) >= prev_high_ref * (1.0 - tol_pct))
             )
-            score_pressure = 1 if in_pressure else 0
+            # 突破前波反彈高點時，原壓力分數歸零
+            score_pressure = 1 if near_valid_high else 0
+            if broke_out_high:
+                if support_converted:
+                    high_status = f"突破後回測不破(支撐轉換{prev_high_ref:.2f})"
+                else:
+                    high_status = f"突破前波反彈高點(壓力歸零/{prev_high_ref:.2f})"
 
-            # 2. 上漲量能萎縮（1 分）：當日上漲且量能低於前一日或 5 日均量
-            vol_ma5_prev = float(np.nanmean(v_s[-6:-1])) if len(v_s) >= 6 else prev_v
+            # 2. 上漲量能萎縮（1 分）
             is_up_day = cur_c > prev_c
             vol_shrunk = (cur_v < prev_v) or (pd.notna(vol_ma5_prev) and vol_ma5_prev > 0 and cur_v < vol_ma5_prev)
             score_vol_shrink = 1 if (is_up_day and vol_shrunk) else 0
@@ -4969,6 +5160,8 @@ class BearishSignalScorer:
             hit_items = []
             if score_pressure:
                 hit_items.append(f"壓力區({prev_high_ref:.2f})")
+            elif broke_out_high:
+                hit_items.append("破前高壓力歸零")
             if score_vol_shrink:
                 hit_items.append("量縮漲")
             if score_top_candle:
@@ -4990,7 +5183,9 @@ class BearishSignalScorer:
             return {
                 "空方訊號總分": total_score,
                 "空方訊號燈號": signal_label,
-                "前波高點壓力價": round(float(prev_high_ref), 2) if pd.notna(prev_high_ref) else np.nan,
+                "前波反彈高點壓力價": round(float(prev_high_ref), 2) if pd.notna(prev_high_ref) else np.nan,
+                "前波高點狀態": high_status,
+                "目前空頭結構是否仍然成立": bear_struct_valid,
                 "進入預設壓力區(1分)": score_pressure,
                 "上漲量能萎縮(1分)": score_vol_shrink,
                 "高檔長上影線吞噬(1分)": score_top_candle,
