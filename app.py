@@ -81,7 +81,7 @@ def get_foreign_fund_flow_report():
         return {"status": "error", "msg": f"外資資金流向監控載入異常：{str(e)}"}
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_bearish_signal_report(schema_ver="v2"):
+def get_bearish_signal_report(schema_ver="v3"):
     try:
         res = core.BearishSignalScorer.evaluate(session=core.get_yf_session())
         base = core.BearishSignalScorer.empty_result("資料不足")
@@ -576,12 +576,12 @@ if selected_page == "🛡️ 跨市場波動率監控":
     st.markdown("---")
     st.subheader("📉 空方訊號評分獨立監控（0~9分制，含外資期貨與前波高點壓力）")
     try:
-        br_res = get_bearish_signal_report("v2")
+        br_res = get_bearish_signal_report("v3")
         bc1, bc2, bc3, bc4 = st.columns(4)
-        bc1.metric("空方訊號總分", f"{br_res['空方訊號總分']} / 9 分", delta=br_res["空方訊號燈號"], delta_color="off")
+        bc1.metric("空方總分 / 含前兆", f"{br_res['空方訊號總分']}/9 ｜ {br_res['強化空方預警總分(含前兆)']}/12", delta=f"原:{br_res['空方訊號燈號']} / 含前兆:{br_res['強化空方預警燈號']}", delta_color="off")
         bc2.metric("前波反彈高點壓力價", f"{br_res['前波反彈高點壓力價']:,.2f}" if pd.notna(br_res["前波反彈高點壓力價"]) else "-", delta=f"{br_res['前波高點狀態']} | 壓:{br_res['進入預設壓力區(1分)']}分", delta_color="off")
         bc3.metric("目前空頭結構是否仍然成立", br_res["目前空頭結構是否仍然成立"], delta=f"外資期貨:{int(br_res['外資期貨淨未平倉(口)']):+,}({br_res['外資期貨資料日期']})" if pd.notna(br_res["外資期貨淨未平倉(口)"]) else f"現期貨:{br_res['外資現貨期貨同步偏空(2分)']}分", delta_color="off")
-        bc4.metric("破昨低 / OTC / 轉升", f"{br_res['跌破前一日低點(2分)']} / {br_res['OTC同步轉弱(1分)']} / {br_res['VIX或VXN重新向上(1分)']} 分", delta=br_res["空方評分診斷摘要"], delta_color="off")
+        bc4.metric("前兆(破線/背離/波動壓縮)", f"{br_res['空方預警_均線跌破(1分)']} / {br_res['空方預警_量價背離(1分)']} / {br_res['空方預警_波動率壓縮突破(1分)']} 分", delta=br_res["空方預警明細"], delta_color="off")
         st.dataframe(core.BearishSignalScorer.to_report_dataframe(br_res), use_container_width=True, hide_index=True)
 
         with st.expander("🔁 加權指數 (^TWII) 空方訊號歷史區間回測（可指定起訖日期）", expanded=False):
@@ -601,6 +601,7 @@ if selected_page == "🛡️ 跨市場波動率監控":
             with bt_c5:
                 bt_exit_score = st.number_input("轉弱平倉分數(<)", min_value=0, max_value=8, value=3, step=1, key="bearish_bt_exit_score")
 
+            bt_use_ew = st.checkbox("納入三項急跌前兆加分（均線跌破＋量價背離＋波動率壓縮突破，滿分12分，建議門檻>=6分）", value=False, key="bearish_bt_use_ew")
             if st.button("🚀 執行加權指數空方訊號回測", type="primary", key="run_bearish_bt_btn"):
                 with st.spinner("⏳ 正在下載加權指數與總經籌碼歷史資料進行逐日回測..."):
                     bt_res = core.BearishSignalScorer.backtest(
@@ -609,6 +610,7 @@ if selected_page == "🛡️ 跨市場波動率監控":
                         entry_score_threshold=int(bt_entry_score),
                         hold_days=int(bt_hold_days),
                         exit_score_below=int(bt_exit_score),
+                        use_early_warnings=bool(bt_use_ew),
                         session=core.get_yf_session()
                     )
                     st.session_state.bearish_bt_res = bt_res

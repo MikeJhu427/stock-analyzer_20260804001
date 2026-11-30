@@ -4676,9 +4676,15 @@ class ZhuTechnicalSystemAnalyzer:
 BEARISH_SIGNAL_COLUMNS = [
     "空方訊號總分",
     "空方訊號燈號",
+    "強化空方預警總分(含前兆)",
+    "強化空方預警燈號",
     "前波反彈高點壓力價",
     "前波高點狀態",
     "目前空頭結構是否仍然成立",
+    "空方預警_均線跌破(1分)",
+    "空方預警_量價背離(1分)",
+    "空方預警_波動率壓縮突破(1分)",
+    "空方預警明細",
     "進入預設壓力區(1分)",
     "上漲量能萎縮(1分)",
     "高檔長上影線吞噬(1分)",
@@ -4707,9 +4713,15 @@ class BearishSignalScorer:
         return {
             "空方訊號總分": 0,
             "空方訊號燈號": f"等待 ({label})",
+            "強化空方預警總分(含前兆)": 0,
+            "強化空方預警燈號": f"等待 ({label})",
             "前波反彈高點壓力價": np.nan,
             "前波高點狀態": label,
             "目前空頭結構是否仍然成立": "資料不足",
+            "空方預警_均線跌破(1分)": 0,
+            "空方預警_量價背離(1分)": 0,
+            "空方預警_波動率壓縮突破(1分)": 0,
+            "空方預警明細": label,
             "進入預設壓力區(1分)": 0,
             "上漲量能萎縮(1分)": 0,
             "高檔長上影線吞噬(1分)": 0,
@@ -4730,6 +4742,111 @@ class BearishSignalScorer:
             if isinstance(sub, dict):
                 params.update(sub)
         return params
+
+    @staticmethod
+    def classify_enhanced_score(score: int) -> str:
+        s = int(score)
+        if s >= 8:
+            return "強空方訊號"
+        if s >= 6:
+            return "確認候選"
+        if s >= 4:
+            return "警戒"
+        return "等待"
+
+    @staticmethod
+    def _evaluate_early_warnings(
+        t_df: pd.DataFrame,
+        vol_res: Optional[Dict] = None,
+        sess: Optional[requests.Session] = None
+    ) -> Dict:
+        """
+        計算三項急跌前兆獨立預警指標（各 1 分，共 0~3 分，不影響原 0~9 分制）：
+        1. 均線跌破 (1分)：收盤跌破 20MA，或同時跌破 5MA 與 10MA 且 5MA 下彎。
+        2. 量價背離 (1分)：近 5 日高點高於前 6~20 日高點（或收盤走高），但對應最大量或 5 日均量低於前波。
+        3. 波動率壓縮突破 (1分)：^TWII HV20 或 ATR14% 由 60 日低分位(<20%)向上突破 20MA，或 VVIX > 95 且 > 20MA。
+        """
+        c_s = t_df["Close"].astype(float)
+        h_s = t_df["High"].astype(float)
+        v_s = t_df["Volume"].astype(float)
+
+        ma5 = c_s.rolling(5).mean()
+        ma10 = c_s.rolling(10).mean()
+        ma20 = c_s.rolling(20).mean()
+
+        cur_c = float(c_s.iloc[-1])
+        cur_ma5 = float(ma5.iloc[-1]) if pd.notna(ma5.iloc[-1]) else np.nan
+        prev_ma5 = float(ma5.iloc[-2]) if len(ma5) >= 2 and pd.notna(ma5.iloc[-2]) else np.nan
+        cur_ma10 = float(ma10.iloc[-1]) if pd.notna(ma10.iloc[-1]) else np.nan
+        cur_ma20 = float(ma20.iloc[-1]) if pd.notna(ma20.iloc[-1]) else np.nan
+
+        ma_break_reasons = []
+        if pd.notna(cur_ma20) and cur_c < cur_ma20:
+            ma_break_reasons.append("破20MA")
+        if pd.notna(cur_ma5) and pd.notna(cur_ma10) and cur_c < cur_ma5 and cur_c < cur_ma10 and (pd.isna(prev_ma5) or cur_ma5 <= prev_ma5):
+            ma_break_reasons.append("破5/10MA")
+        sc_ma = 1 if len(ma_break_reasons) > 0 else 0
+
+        # 2. 量價背離（高檔／反彈價高量縮）
+        sc_pv = 0
+        if len(t_df) >= 20:
+            rec_h = float(h_s.iloc[-5:].max())
+            old_h = float(h_s.iloc[-20:-5].max())
+            rec_v_max = float(v_s.iloc[-5:].max())
+            old_v_max = float(v_s.iloc[-20:-5].max())
+            vol_ma5_now = float(v_s.iloc[-5:].mean())
+            vol_ma20_now = float(v_s.iloc[-20:].mean())
+            if (rec_h >= old_h * 0.995) and (rec_v_max < old_v_max * 0.90 or vol_ma5_now < vol_ma20_now * 0.85):
+                sc_pv = 1
+
+        # 3. 波動率壓縮突破
+        sc_vol_comp = 0
+        vol_comp_reasons = []
+        if isinstance(vol_res, dict) and isinstance(vol_res.get("c_triggers"), dict):
+            ct = vol_res["c_triggers"]
+            if ct.get("hv20"):
+                vol_comp_reasons.append("HV20壓縮突破")
+            if ct.get("atr14"):
+                vol_comp_reasons.append("ATR14%壓縮突破")
+            if ct.get("vvix"):
+                vol_comp_reasons.append("VVIX預警")
+        elif len(t_df) >= 30:
+            cfg_vm = VolatilityMonitorConfig()
+            log_ret = np.log(c_s / c_s.shift(1))
+            hv20 = log_ret.rolling(20).std() * np.sqrt(252) * 100.0
+            hv20_ma20 = hv20.rolling(20).mean()
+            hv20_pct60 = CrossMarketVolatilityMonitor._rolling_percentile(hv20, cfg_vm.local_vol_lookback)
+            if CrossMarketVolatilityMonitor._check_compression_breakout(hv20, hv20_ma20, hv20_pct60, cfg_vm):
+                vol_comp_reasons.append("HV20壓縮突破")
+
+            l_s = t_df["Low"].astype(float)
+            prev_c = c_s.shift(1)
+            tr = pd.concat([(h_s - l_s), (h_s - prev_c).abs(), (l_s - prev_c).abs()], axis=1).max(axis=1)
+            atr14 = tr.ewm(alpha=1 / 14.0, min_periods=14, adjust=False).mean()
+            atr_pct = atr14 / (c_s + 1e-8) * 100.0
+            atr_ma20 = atr_pct.rolling(20).mean()
+            atr_pct60 = CrossMarketVolatilityMonitor._rolling_percentile(atr_pct, cfg_vm.local_vol_lookback)
+            if CrossMarketVolatilityMonitor._check_compression_breakout(atr_pct, atr_ma20, atr_pct60, cfg_vm):
+                vol_comp_reasons.append("ATR14%壓縮突破")
+
+        if vol_comp_reasons:
+            sc_vol_comp = 1
+
+        ew_tags = []
+        if sc_ma:
+            ew_tags.append(f"均線跌破({'+'.join(ma_break_reasons)})")
+        if sc_pv:
+            ew_tags.append("量價背離")
+        if sc_vol_comp:
+            ew_tags.append("+".join(vol_comp_reasons))
+
+        return {
+            "sc_ma": sc_ma,
+            "sc_pv": sc_pv,
+            "sc_vol_comp": sc_vol_comp,
+            "ew_total": int(sc_ma + sc_pv + sc_vol_comp),
+            "ew_detail": " / ".join(ew_tags) if ew_tags else "無前兆觸發"
+        }
 
     @staticmethod
     def classify_score(score: int) -> str:
@@ -5157,6 +5274,10 @@ class BearishSignalScorer:
             )
             signal_label = BearishSignalScorer.classify_score(total_score)
 
+            ew_info = BearishSignalScorer._evaluate_early_warnings(t_df, vol_res=vol_res, sess=sess)
+            enhanced_score = int(total_score + ew_info["ew_total"])
+            enhanced_label = BearishSignalScorer.classify_enhanced_score(enhanced_score)
+
             hit_items = []
             if score_pressure:
                 hit_items.append(f"壓力區({prev_high_ref:.2f})")
@@ -5183,9 +5304,15 @@ class BearishSignalScorer:
             return {
                 "空方訊號總分": total_score,
                 "空方訊號燈號": signal_label,
+                "強化空方預警總分(含前兆)": enhanced_score,
+                "強化空方預警燈號": enhanced_label,
                 "前波反彈高點壓力價": round(float(prev_high_ref), 2) if pd.notna(prev_high_ref) else np.nan,
                 "前波高點狀態": high_status,
                 "目前空頭結構是否仍然成立": bear_struct_valid,
+                "空方預警_均線跌破(1分)": ew_info["sc_ma"],
+                "空方預警_量價背離(1分)": ew_info["sc_pv"],
+                "空方預警_波動率壓縮突破(1分)": ew_info["sc_vol_comp"],
+                "空方預警明細": ew_info["ew_detail"],
                 "進入預設壓力區(1分)": score_pressure,
                 "上漲量能萎縮(1分)": score_vol_shrink,
                 "高檔長上影線吞噬(1分)": score_top_candle,
@@ -5209,6 +5336,7 @@ class BearishSignalScorer:
         hold_days: int = 15,
         exit_score_below: int = 3,
         round_trip_cost: float = 0.002,
+        use_early_warnings: bool = False,
         session: Optional[requests.Session] = None,
         config: Optional[Dict] = None
     ) -> Dict:
@@ -5354,12 +5482,15 @@ class BearishSignalScorer:
                     "high": float(t_df["High"].iloc[i]),
                     "low": float(t_df["Low"].iloc[i]),
                     "close": float(t_df["Close"].iloc[i]),
-                    "score": int(ev["空方訊號總分"]),
-                    "light": ev["空方訊號燈號"],
+                    "score": int(ev["強化空方預警總分(含前兆)"]) if use_early_warnings else int(ev["空方訊號總分"]),
+                    "raw_score": int(ev["空方訊號總分"]),
+                    "enh_score": int(ev["強化空方預警總分(含前兆)"]),
+                    "light": ev["強化空方預警燈號"] if use_early_warnings else ev["空方訊號燈號"],
                     "res_high": ev["前波反彈高點壓力價"],
                     "high_status": ev["前波高點狀態"],
                     "bear_valid": ev["目前空頭結構是否仍然成立"],
-                    "diag": ev["空方評分診斷摘要"]
+                    "ew_diag": ev["空方預警明細"],
+                    "diag": f"{ev['空方評分診斷摘要']} | 前兆:{ev['空方預警明細']}" if use_early_warnings else ev["空方評分診斷摘要"]
                 })
 
             if not daily_records:
