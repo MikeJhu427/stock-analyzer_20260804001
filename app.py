@@ -81,9 +81,13 @@ def get_foreign_fund_flow_report():
         return {"status": "error", "msg": f"外資資金流向監控載入異常：{str(e)}"}
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_bearish_signal_report():
+def get_bearish_signal_report(schema_ver="v2"):
     try:
-        return core.BearishSignalScorer.evaluate(session=core.get_yf_session())
+        res = core.BearishSignalScorer.evaluate(session=core.get_yf_session())
+        base = core.BearishSignalScorer.empty_result("資料不足")
+        if isinstance(res, dict):
+            base.update(res)
+        return base
     except Exception as e:
         return core.BearishSignalScorer.empty_result(f"載入異常:{str(e)[:20]}")
 
@@ -572,7 +576,7 @@ if selected_page == "🛡️ 跨市場波動率監控":
     st.markdown("---")
     st.subheader("📉 空方訊號評分獨立監控（0~9分制，含外資期貨與前波高點壓力）")
     try:
-        br_res = get_bearish_signal_report()
+        br_res = get_bearish_signal_report("v2")
         bc1, bc2, bc3, bc4 = st.columns(4)
         bc1.metric("空方訊號總分", f"{br_res['空方訊號總分']} / 9 分", delta=br_res["空方訊號燈號"], delta_color="off")
         bc2.metric("前波反彈高點壓力價", f"{br_res['前波反彈高點壓力價']:,.2f}" if pd.notna(br_res["前波反彈高點壓力價"]) else "-", delta=f"{br_res['前波高點狀態']} | 壓:{br_res['進入預設壓力區(1分)']}分", delta_color="off")
