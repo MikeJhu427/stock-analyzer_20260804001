@@ -132,6 +132,8 @@ def _format_scan_excel_sheet(writer, sheet_name: str = "Sheet1"):
             "實體留倉量(張)",
             "實體20日均量(張)",
             "實體量比",
+            "前一日實體留倉量(張)",
+            "當日實體量增減(張)",
             "朱氏_1/2中線價",
             "朱氏_大量變盤高點",
             "朱氏_大量變盤低點",
@@ -186,6 +188,9 @@ def _build_app_scan_columns(config_dict: dict, div_pairs: list, existing_cols=No
         if col not in all_cols:
             all_cols.append(col)
     for col in core.REAL_TURNOVER_COLUMNS:
+        if col not in all_cols:
+            all_cols.append(col)
+    for col in core.REAL_TURNOVER_EXT_COLUMNS:
         if col not in all_cols:
             all_cols.append(col)
     for col in core.ZHU_SYSTEM_COLUMNS:
@@ -1093,9 +1098,14 @@ elif selected_page == "🚀 全市場智慧掃描":
                 if c not in res_df.columns:
                     res_df[c] = np.nan
             res_df = res_df[cols]
-            sort_keys = [k for k in ["*年線回測分數", "共振分數", "反轉分數", "VCP分數"] if k in res_df.columns]
+            if "當日收盤" in res_df.columns:
+                _c_num = pd.to_numeric(res_df["當日收盤"], errors="coerce")
+                res_df["_Price_Tier_20_150"] = ((_c_num >= 20.0) & (_c_num <= 150.0)).astype(int)
+            sort_keys = [k for k in ["_Price_Tier_20_150", "*年線回測分數", "共振分數", "反轉分數", "VCP分數"] if k in res_df.columns]
             if sort_keys:
-                res_df = res_df.sort_values(by=sort_keys, ascending=False).reset_index(drop=True)
+                res_df = res_df.sort_values(by=sort_keys, ascending=[False]*len(sort_keys)).reset_index(drop=True)
+            if "_Price_Tier_20_150" in res_df.columns:
+                res_df = res_df.drop(columns=["_Price_Tier_20_150"])
             res_df.index = res_df.index + 1
         else:
             # 0 檔符合條件時仍保留完整原有欄位＋均線壓縮＋威科夫＋8 項實體量新增欄位的空表結構

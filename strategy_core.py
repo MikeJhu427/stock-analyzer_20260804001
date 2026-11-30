@@ -3378,6 +3378,12 @@ REAL_TURNOVER_COLUMNS = [
     "實體量能判讀"
 ]
 
+REAL_TURNOVER_EXT_COLUMNS = [
+    "前一日實體留倉量(張)",
+    "當日實體量增減(張)",
+    "收紅過前高"
+]
+
 
 class RealTurnoverVolumeAnalyzer:
     """
@@ -3719,6 +3725,109 @@ class RealTurnoverVolumeAnalyzer:
             return RealTurnoverVolumeAnalyzer.empty_metrics()
 
     @staticmethod
+    def empty_ext_metrics() -> Dict:
+        return {
+            "前一日實體留倉量(張)": np.nan,
+            "當日實體量增減(張)": np.nan,
+            "收紅過前高": "資料不足"
+        }
+
+    @staticmethod
+    def evaluate_third_priority_metrics(
+        daily_df: Optional[pd.DataFrame],
+        target_date_str: str,
+        real_vol_today: float,
+        actual_dt_str: Optional[str] = None,
+        session: Optional[requests.Session] = None,
+        cache: Optional[Dict] = None
+    ) -> Dict:
+        """
+        計算第三優先所需欄位：
+        - 前一日實體留倉量(張)（對齊日的前一交易日總成交張數扣除當日沖銷張數）
+        - 當日實體量增減(張)（當日實體留倉量 - 前一日實體留倉量）
+        - 收紅過前高（當日收盤 > 當日開盤 且 當日收盤 > 前一交易日最高價）
+        """
+        try:
+            if daily_df is None or daily_df.empty:
+                return RealTurnoverVolumeAnalyzer.empty_ext_metrics()
+
+            sess = session if session is not None else get_yf_session()
+            shared_cache = cache if cache is not None else {}
+
+            df = daily_df.copy()
+            idx = pd.to_datetime(df.index)
+            try:
+                if idx.tz is not None:
+                    idx = idx.tz_convert("Asia/Taipei").tz_localize(None)
+            except Exception:
+                if idx.tz is not None:
+                    idx = idx.tz_localize(None)
+            df.index = idx.normalize()
+            df = df[~df.index.duplicated(keep="last")].sort_index()
+
+            if "Volume_Lots" not in df.columns:
+                df["Volume_Lots"] = pd.to_numeric(df["Volume"], errors="coerce") / 1000.0
+
+            parsed_target = RealTurnoverVolumeAnalyzer._parse_date(actual_dt_str) or RealTurnoverVolumeAnalyzer._parse_date(target_date_str)
+            if parsed_target is None:
+                parsed_target = df.index[-1].date()
+            target_ts = pd.Timestamp(parsed_target)
+
+            df_upto = df[df.index <= target_ts]
+            if len(df_upto) < 2:
+                return RealTurnoverVolumeAnalyzer.empty_ext_metrics()
+
+            last_row = df_upto.iloc[-1]
+            prev_row = df_upto.iloc[-2]
+            prev_ts = df_upto.index[-2]
+
+            o_t = float(last_row["Open"]) if pd.notna(last_row["Open"]) else np.nan
+            c_t = float(last_row["Close"]) if pd.notna(last_row["Close"]) else np.nan
+            h_prev = float(prev_row["High"]) if pd.notna(prev_row["High"]) else np.nan
+
+            if all(pd.notna([o_t, c_t, h_prev])):
+                red_break_prev_high = "✅ 是" if (c_t > o_t and c_t > h_prev) else "❌ 否"
+            else:
+                red_break_prev_high = "資料不足"
+
+            prev_vol_lots = float(prev_row["Volume_Lots"]) if pd.notna(prev_row["Volume_Lots"]) else np.nan
+            if pd.isna(prev_vol_lots) or pd.isna(real_vol_today):
+                return {
+                    "前一日實體留倉量(張)": np.nan,
+                    "當日實體量增減(張)": np.nan,
+                    "收紅過前高": red_break_prev_high
+                }
+
+            code = str(df_upto.index.name or "").split(".")[0].strip()
+            dt_prev_lots = 0.0
+            start_dt = prev_ts.date() - datetime.timedelta(days=5)
+            end_dt = prev_ts.date()
+            if code and code.isdigit():
+                dt_s = RealTurnoverVolumeAnalyzer._fetch_finmind_day_trading(code, start_dt, end_dt, sess)
+                if not dt_s.empty and prev_ts in dt_s.index:
+                    dt_prev_lots = float(dt_s.loc[prev_ts])
+                else:
+                    # Fallback via official single-day map if needed
+                    day_map = RealTurnoverVolumeAnalyzer._fetch_twse_twtb4u_by_date(prev_ts.date(), sess, shared_cache)
+                    if code in day_map:
+                        dt_prev_lots = float(day_map[code])
+                    else:
+                        tpex_map = RealTurnoverVolumeAnalyzer._fetch_tpex_day_trading_by_date(prev_ts.date(), sess, shared_cache)
+                        if code in tpex_map:
+                            dt_prev_lots = float(tpex_map[code])
+
+            prev_real_vol = round(max(prev_vol_lots - max(dt_prev_lots, 0.0), 0.0), 2)
+            diff_real_vol = round(float(real_vol_today) - prev_real_vol, 2)
+
+            return {
+                "前一日實體留倉量(張)": prev_real_vol,
+                "當日實體量增減(張)": diff_real_vol,
+                "收紅過前高": red_break_prev_high
+            }
+        except Exception:
+            return RealTurnoverVolumeAnalyzer.empty_ext_metrics()
+
+    @staticmethod
     def enrich_candidates(
         candidates: List[Dict],
         daily_df_map: Dict[str, pd.DataFrame],
@@ -3753,6 +3862,19 @@ class RealTurnoverVolumeAnalyzer:
                 cache=shared_cache
             )
             item.update(metrics)
+
+            df_for_ext = daily_df.copy() if isinstance(daily_df, pd.DataFrame) and not daily_df.empty else None
+            if df_for_ext is not None:
+                df_for_ext.index.name = full_ticker
+            ext_metrics = RealTurnoverVolumeAnalyzer.evaluate_third_priority_metrics(
+                daily_df=df_for_ext,
+                target_date_str=target_date_str,
+                real_vol_today=metrics.get("實體留倉量(張)", np.nan),
+                actual_dt_str=metrics.get("實體量資料日期"),
+                session=sess,
+                cache=shared_cache
+            )
+            item.update(ext_metrics)
 
             if progress_callback:
                 try:

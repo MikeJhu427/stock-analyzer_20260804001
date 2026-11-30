@@ -147,6 +147,9 @@ def _build_scan_output_columns(config: dict, div_pairs: list, existing_cols=None
     for col in core.REAL_TURNOVER_COLUMNS:
         if col not in all_cols:
             all_cols.append(col)
+    for col in core.REAL_TURNOVER_EXT_COLUMNS:
+        if col not in all_cols:
+            all_cols.append(col)
     for col in core.ZHU_SYSTEM_COLUMNS:
         if col not in all_cols:
             all_cols.append(col)
@@ -171,6 +174,8 @@ def _format_main_scan_sheet(writer, sheet_name: str = MAIN_SCAN_SHEET_NAME):
             "實體留倉量(張)",
             "實體20日均量(張)",
             "實體量比",
+            "前一日實體留倉量(張)",
+            "當日實體量增減(張)",
             "朱氏_1/2中線價",
             "朱氏_大量變盤高點",
             "朱氏_大量變盤低點",
@@ -855,9 +860,14 @@ def run_full_scan():
             if c not in res_df.columns:
                 res_df[c] = np.nan
         res_df = res_df[cols]
-        sort_keys = [k for k in ["*年線回測分數", "共振分數", "反轉分數", "VCP分數"] if k in res_df.columns]
+        if "當日收盤" in res_df.columns:
+            _c_num = pd.to_numeric(res_df["當日收盤"], errors="coerce")
+            res_df["_Price_Tier_20_150"] = ((_c_num >= 20.0) & (_c_num <= 150.0)).astype(int)
+        sort_keys = [k for k in ["_Price_Tier_20_150", "*年線回測分數", "共振分數", "反轉分數", "VCP分數"] if k in res_df.columns]
         if sort_keys:
             res_df = res_df.sort_values(by=sort_keys, ascending=[False]*len(sort_keys)).reset_index(drop=True)
+        if "_Price_Tier_20_150" in res_df.columns:
+            res_df = res_df.drop(columns=["_Price_Tier_20_150"])
         res_df.index = res_df.index + 1
 
         print("📊 掃描完成！最終報表標的預覽：")
