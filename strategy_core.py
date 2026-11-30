@@ -386,7 +386,7 @@ class ExpertTradingStrategy:
             }).dropna()
             w_df = TechnicalIndicators.add_kd(w_df)
             w_df['W_Bull'] = w_df['K'] > w_df['D']
-            w_bull_series = w_df['W_Bull'].reindex(df.index, method='ffill').fillna(False)
+            w_bull_series = w_df['W_Bull'].reindex(df.index, method='ffill').astype('boolean').fillna(False).astype(bool)
         except Exception:
             w_bull_series = pd.Series(False, index=df.index)
             
@@ -4925,16 +4925,62 @@ class BearishSignalScorer:
         }
 
     @staticmethod
-    def _fetch_otc_index_df(session: Optional[requests.Session] = None, period: str = "6mo") -> pd.DataFrame:
+    def _fetch_otc_index_df(
+        session: Optional[requests.Session] = None,
+        period: str = "6mo",
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None
+    ) -> pd.DataFrame:
+        """
+        抓取櫃買指數（OTC / TPEx）歷史日線（改用 FinMind TaiwanStockPrice，避開 Yahoo Finance 無 ^TWOII 代號問題）。
+        """
         sess = session if session is not None else get_yf_session()
-        for sym in ("^TWOII", "TWOII.TW"):
-            try:
-                raw = yf.download(sym, period=period, interval="1d", auto_adjust=False, progress=False, threads=False, session=sess)
-                df = BearMarketSafeHavenStrategy._extract_ticker_df(raw, sym, single_ticker=True)
-                if not df.empty and len(df) >= 20:
-                    return df
-            except Exception:
-                continue
+        tw_tz = datetime.timezone(datetime.timedelta(hours=8))
+        today_dt = datetime.datetime.now(tw_tz).date()
+
+        if start_date and end_date:
+            s_str = str(start_date)[:10]
+            e_str = str(end_date)[:10]
+        else:
+            days_back = 210 if period == "6mo" else 365
+            s_str = (today_dt - datetime.timedelta(days=days_back)).strftime("%Y-%m-%d")
+            e_str = today_dt.strftime("%Y-%m-%d")
+
+        try:
+            url = "https://api.finmindtrade.com/api/v4/data"
+            params = {
+                "dataset": "TaiwanStockPrice",
+                "data_id": "TPEx",
+                "start_date": s_str,
+                "end_date": e_str
+            }
+            headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+            resp = sess.get(url, params=params, headers=headers, timeout=15, verify=False)
+            if resp.status_code == 200:
+                rows = resp.json().get("data") or []
+                if rows:
+                    raw_df = pd.DataFrame(rows)
+                    rename_map = {
+                        "open": "Open",
+                        "max": "High",
+                        "min": "Low",
+                        "close": "Close",
+                        "Trading_Volume": "Volume"
+                    }
+                    raw_df = raw_df.rename(columns=rename_map)
+                    if "date" in raw_df.columns and "Close" in raw_df.columns:
+                        if "Volume" not in raw_df.columns:
+                            raw_df["Volume"] = 0.0
+                        for col in ("Open", "High", "Low"):
+                            if col not in raw_df.columns:
+                                raw_df[col] = raw_df["Close"]
+                        raw_df["date"] = pd.to_datetime(raw_df["date"]).dt.normalize()
+                        raw_df = raw_df.set_index("date")
+                        norm_df = BearMarketSafeHavenStrategy._normalize_ohlcv_df(raw_df)
+                        if not norm_df.empty and len(norm_df) >= 5:
+                            return norm_df
+        except Exception:
+            pass
         return pd.DataFrame()
 
     @staticmethod
@@ -5116,7 +5162,8 @@ class BearishSignalScorer:
         flow_res: Optional[Dict] = None,
         twii_df: Optional[pd.DataFrame] = None,
         otc_df: Optional[pd.DataFrame] = None,
-        fut_res: Optional[Dict] = None
+        fut_res: Optional[Dict] = None,
+        allow_fetch_otc: bool = True
     ) -> Dict:
         """
         計算大盤空方訊號評分（0~9 分），完整支援：
@@ -5223,7 +5270,7 @@ class BearishSignalScorer:
 
             # 5. OTC 同步轉弱（1 分）
             o_df = BearMarketSafeHavenStrategy._normalize_ohlcv_df(otc_df)
-            if o_df.empty:
+            if o_df.empty and allow_fetch_otc:
                 o_df = BearishSignalScorer._fetch_otc_index_df(sess, period="6mo")
             otc_weak = False
             if not o_df.empty and len(o_df) >= 5:
@@ -5368,9 +5415,7 @@ class BearishSignalScorer:
             if t_df.empty or len(t_df) < 30:
                 return {"status": "error", "msg": "無法取得足夠的加權指數 (^TWII) 歷史資料。"}
 
-            o_df = _dl_ohlcv("^TWOII")
-            if o_df.empty:
-                o_df = _dl_ohlcv("TWOII.TW")
+            o_df = BearishSignalScorer._fetch_otc_index_df(sess, start_date=dl_start, end_date=dl_end)
 
             vix_df = _dl_ohlcv("^VIX")
             vxn_df = _dl_ohlcv("^VXN")
@@ -5472,7 +5517,8 @@ class BearishSignalScorer:
                     flow_res=flow_slice,
                     twii_df=sub_twii,
                     otc_df=sub_otc,
-                    fut_res=fut_slice
+                    fut_res=fut_slice,
+                    allow_fetch_otc=False
                 )
                 daily_records.append({
                     "idx": i,

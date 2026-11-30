@@ -1,4 +1,5 @@
 import os
+import logging
 import io
 import glob
 import time
@@ -8,6 +9,8 @@ import numpy as np
 import pandas as pd
 import strategy_core as core
 import ma_squeeze_strategy as msq
+
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 CONFIG = core.DEFAULT_CONFIG.copy()
 MAIN_SCAN_SHEET_NAME = "全市場掃描結果"

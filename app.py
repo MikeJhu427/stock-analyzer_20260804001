@@ -1,4 +1,5 @@
 import os
+import logging
 import io
 import json
 import warnings
@@ -20,6 +21,7 @@ import ma_squeeze_strategy as msq
 importlib.reload(core)
 importlib.reload(msq)
 warnings.filterwarnings("ignore")
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 OUTPUT_COLUMN_CONFIG = {
     "show_ma120_240_bear_align": True,
