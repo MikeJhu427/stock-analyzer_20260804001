@@ -1,6 +1,6 @@
 # 📈 台股 K線型態與位階深度解析與自動化掃描系統 (v8.8)
 
-本專案是一套整合**總經跨市場波動率體制濾網**、**外資實質資金流向連動監控**、**空方訊號評分與加權指數歷史區間回測**、**空頭避風港強勢股掃描（方案 B）**、**第一階段流動性過濾（月均量 $> 300$ 張）與 8 大多空／波段選股策略引擎**、**第一階段獨立並行之「均線極致壓縮後一陽穿多線」右側突破引擎 (`ma_squeeze_strategy.py` v11)**、**均線壓縮無未來函數歷史回測驗證引擎 (`backtest_ma_squeeze.py` v5) 與多維度排列組合單一 XLSX 分頁網格引擎 (`backtest_ma_squeeze_grid.py`)**、**第二階段威科夫吸籌 (`WyckoffAccumulationAnalyzer`) 有限狀態機偵測**、**朱氏技術分析實戰體系 (`ZhuTechnicalSystemAnalyzer`) 獨立診斷**、**實體波段留倉量 (`RealTurnoverVolumeAnalyzer`) 後置籌碼判讀**，以及**機構級財報三表交叉勾稽 (`FinancialAuditStrategy` V5)** 的全方位台股量化分析平台。
+本專案是一套整合**總經跨市場波動率體制濾網**、**外資實質資金流向連動監控**、**空方訊號評分與加權指數歷史區間回測**、**空頭避風港強勢股掃描（方案 B）**、**第一階段流動性過濾（月均量 $> 300$ 張）與 8 大多空／波段選股策略引擎**、**第一階段獨立並行之「均線極致壓縮後一陽穿多線」右側突破引擎 (`ma_squeeze_strategy.py` v11)**、**均線壓縮無未來函數歷史回測驗證引擎 (`backtest_ma_squeeze.py` v5) 與多維度排列組合單一 XLSX 分頁網格引擎 (`backtest_ma_squeeze_grid.py`)**、**第二階段威科夫吸籌 (`WyckoffAccumulationAnalyzer`) 有限狀態機偵測**、**朱氏技術分析實戰體系 (`ZhuTechnicalSystemAnalyzer`) 獨立診斷**、**實體波段留倉量 (`RealTurnoverVolumeAnalyzer`) 後置籌碼判讀**、**K 棒振幅佔比指標 (`CANDLE_RATIO_COLUMNS`)**，以及**機構級財報三表交叉勾稽 (`FinancialAuditStrategy` V5)** 的全方位台股量化分析平台。
 
 系統同時支援 **Streamlit 7 大分頁互動式 Web 介面 (`app.py`)** 與 **GitHub Actions 無人值守盤後排程 (`scan_task3.py`)**，並可將完整報表透過 JSON + Base64 無損上傳至 Google Drive。
 
@@ -10,9 +10,9 @@
 
 | 功能分頁 / 模組名稱 | 核心類別 / 腳本 | 主要用途與定位 |
 | :--- | :--- | :--- |
-| **🛡️ 跨市場波動率監控** (Tab 1) | `CrossMarketVolatilityMonitor`、`fetch_foreign_fund_flow`、`ZhuTechnicalSystemAnalyzer`、`BearishSignalScorer` | 監控美股與台股波動率體制、外資現貨買賣超與 USD/TWD 匯率連動、朱氏大盤道氏與變盤線結構、空方訊號評分（0～9 分與含前兆 0～12 分）及 `^TWII` 歷史區間回測 |
+| **🛡️ 跨市場波動率監控** (Tab 1) | `CrossMarketVolatilityMonitor`、`fetch_foreign_fund_flow`、`ZhuTechnicalSystemAnalyzer`、`BearishSignalScorer` | 監控美股與台股波動率體制、外資現貨買賣超與 USD/TWD 匯率連動、朱氏大盤道氏與變盤線結構、空方訊號評分（0～9 分與含前兆 0～12 分）及 `^TWII` 歷史區間回測（含雙條件模式） |
 | **📊 單檔深度解析** (Tab 2) | `app.py`、`TechnicalIndicators`、`ExpertTradingStrategy`、`ZhuTechnicalSystemAnalyzer` | 針對單一股票代號進行近兩年日線深度診斷，整合均線、VWMA20 籌碼成本線、近兩月最大量防守線、量能動能圖與朱氏獨立診斷 |
-| **🚀 全市場智慧掃描** (Tab 3 & `scan_task3.py`) | `ScanEngine`、`ALGO_REGISTRY`、`MASqueezeBreakoutStrategy`、`WyckoffAccumulationAnalyzer`、`RealTurnoverVolumeAnalyzer` | 自動抓取上市櫃清單，執行 300 張流動性濾網、8 大策略與均線壓縮一陽穿多線獨立並行、長天期複審、威科夫吸籌、朱氏體系與實體波段留倉量補齊 |
+| **🚀 全市場智慧掃描** (Tab 3 & `scan_task3.py`) | `ScanEngine`、`ALGO_REGISTRY`、`MASqueezeBreakoutStrategy`、`WyckoffAccumulationAnalyzer`、`RealTurnoverVolumeAnalyzer` | 自動抓取上市櫃清單，執行 300 張流動性濾網、8 大策略與均線壓縮一陽穿多線獨立並行、長天期複審、威科夫吸籌、朱氏體系、實體波段留倉量與 K 棒上引／實體／下引佔比計算 |
 | **📑 財報三表地雷掃描** (Tab 4) | `FinancialAuditStrategy` (V5) | 交叉勾稽損益表、資產負債表與現金流量表，內建合約負債與存貨擴張防誤判引擎，提供單檔健檢與自選股批次掃描 |
 | **📐 幾何型態滿足點測距** (Tab 5) | `GeometricPatternStrategy`、`ZhuTechnicalSystemAnalyzer` | 自動萃取波段轉折極值，提供實體收盤與影線極值雙模式 W 底／M 頭 1:1 與 1.618 測距、SPC Z-Score 管制及三日不破檢核 |
 | **🤖 量化型態狀態機 (程式A)** (Tab 6) | `QuantPatternEngine`、`PatternState`、`ZhuTechnicalSystemAnalyzer` | 結合 60 日波段位階濾網、7 種水平型態演化狀態、6 類斜向收斂楔形／通道趨勢線引擎與盤中即時價模擬 |
@@ -63,11 +63,11 @@
   * 輸出 `強化空方預警總分(含前兆)`、`強化空方預警燈號`（`0～3` 等待、`4～5` 警戒、`6～7` 確認候選、`8～12` 強空方訊號）與 `空方預警明細`。
 * **加權指數（`^TWII`）無未來函數區間回測（`BearishSignalScorer.backtest()` 與 `app.py` Tab 1）**：
   * 支援自訂回測起訖日期（`start_date`、`end_date`）、最長持有交易日數（預設 `15` 日）、轉弱平倉分數（預設 `< 3` 分）與交易成本，於訊號確認隔日（$t+1$）開盤建立空單，遇「結構失效停損（突破前波高點／空頭結構不成立）」、「訊號轉弱平倉」或「到期平倉」出場。
-  * 支援三種進場模式：**原版分數門檻（0～9 分）**、**含前兆強化分數門檻（0～12 分）**與**雙條件同時滿足（原版分數 $\ge$ 門檻 且 含前兆分數 $\ge$ 門檻）**，並可匯出包含「回測績效總覽」、「逐筆交易明細（含 MFE / MAE）」與「每日空方分數軌跡」的三工作表 Excel 報表。
+  * 支援三種進場模式：**原版分數門檻（0～9 分）**、**含前兆強化分數門檻（0～12 分）**與**雙條件同時滿足（`dual_condition_mode=True`，同時要求 `空方訊號總分 >= entry_score_threshold` 且 `強化空方預警總分(含前兆) >= enhanced_entry_threshold`，並以原版分數跌破 `exit_score_below` 作為轉弱平倉基準）**，可匯出包含「回測績效總覽」、「逐筆交易明細（含 MFE / MAE）」與「每日空方分數軌跡」的三工作表 Excel 報表。
 
 ---
 
-## 🚀 貳、全市場選股、威科夫、朱氏體系與實體波段留倉量
+## 🚀 貳、全市場選股、威科夫、朱氏體系、實體波段留倉量與 K 棒佔比
 
 ### 1. 第一階段流動性過濾與 8 大選股策略（`ALGO_REGISTRY`）
 * **流動性前置濾網**：將 `yfinance` 成交量（股）除以 `1,000` 換算為「張」，計算 20 日均量（`Vol_MA20`），第一階段預設僅保留 $\text{Vol\_MA20} > 300$ 張標的（`app.py` 指定個股測試除外），策略計分預設月均量門檻為 `1,000` 張。
@@ -92,10 +92,12 @@
   5. **還原月 K KD 近 12 個月金叉硬性濾網**：無未來函數逐日計算還原月 K `KD(9,3,3)`，要求近 12 個月內曾發生金叉且金叉後至當日未出現死叉。
 * **30 日回測與飆股點火強度**：輸出 `均線壓縮一陽穿多線回測滿足次數`、`飆股點火強度(當日)`、`均線壓縮飆股點火30日回測次數`、過熱警示標籤與存活防出貨檢核。
 
-### 3. 威科夫吸籌、朱氏技術分析體系與實體波段留倉量
-* **威科夫吸籌有限狀態機 (`WyckoffAccumulationAnalyzer`)**：於近 180 日視窗內依 `DOWNTREND` $\rightarrow$ `SC_DETECTED` $\rightarrow$ `TR_FORMED` $\rightarrow$ `SPRING_TRIGGERED` $\rightarrow$ `SOS_CONFIRMED` 順序推進，结合 14 日 ATR、`find_peaks` 與 BBW 收斂界定 TR 支撐／壓力，支援淨非當沖量切換、三大法人背離預留介面與連續 3 日破底重置。
+### 3. 威科夫吸籌、朱氏技術分析體系、實體波段留倉量與 K 棒佔比
+* **威科夫吸籌有限狀態機 (`WyckoffAccumulationAnalyzer`)**：於近 180 日視窗內依 `DOWNTREND` $\rightarrow$ `SC_DETECTED` $\rightarrow$ `TR_FORMED` $\rightarrow$ `SPRING_TRIGGERED` $\rightarrow$ `SOS_CONFIRMED` 順序推進，結合 14 日 ATR、`find_peaks` 與 BBW 收斂界定 TR 支撐／壓力，支援淨非當沖量切換、三大法人背離預留介面與連續 3 日破底重置。
 * **朱氏技術分析實戰體系 (`ZhuTechnicalSystemAnalyzer`)**：獨立輸出 14 項欄位，涵蓋近 90 日道氏趨勢結構、5MA/20MA 扣抵狀態、前波高低點 1/2 中線與打腳位階、20MA 三日不破狀態（及頸線三日檢核）、右側收盤過前高確認、大量變盤線高低點突破／跌破、5MA 乖離防追高與硬停損／5MA/10MA 移動停利參考。
 * **實體波段留倉量 (`RealTurnoverVolumeAnalyzer`)**：僅針對入選候選標的批次抓取當沖張數（FinMind `TaiwanStockDayTrading`，備援 TWSE `TWTB4U` 與 TPEx 當沖統計），計算當沖率、實體留倉量、實體 20 日均量、實體量比、前後日實體量增減、收紅過前高與三級量能判讀（`有效實體放量`、`⚠️高當沖假爆量陷阱`、`一般換手`）及資料日期同步狀態。
+* **K 棒振幅佔比指標 (`TechnicalIndicators.calc_candle_ratios` & `CANDLE_RATIO_COLUMNS`)**：以當日 K 棒總振幅（$\text{High} - \text{Low}$）為 `1`，計算 `上引佔比`、`實體佔比`、`下引佔比`（保留 4 位小數，高低點相等時回傳 `0.0`），並納入 `scan_task3.py` 與 `app.py` 匯出欄位（含 0 檔空表結構）及 Excel 工作表數值格式化。
+* **系統穩定性與日誌優化**：`ExpertTradingStrategy.evaluate()` 週 KD 序列採用 `.astype('boolean').fillna(False).astype(bool)` 消除 pandas `FutureWarning`；`scan_task3.py` 與 `app.py` 設定 `logging.getLogger("yfinance").setLevel(logging.CRITICAL)` 抑制下市或無行情代號雜訊。
 
 ---
 
@@ -129,7 +131,7 @@
 
 ```text
 ├── app.py                                 # Streamlit 互動式 Web 系統主程式（7 大功能分頁）
-├── strategy_core.py                       # 核心領域運算模組（波動率、外資流向、空方評分與回測、8大策略、威科夫、實體量、朱氏體系、方案B、財報、幾何與狀態機）
+├── strategy_core.py                       # 核心領域運算模組（波動率、外資流向、空方評分與回測、8大策略、威科夫、實體量、朱氏體系、K棒佔比、方案B、財報、幾何與狀態機）
 ├── ma_squeeze_strategy.py                 # 獨立並行策略模組：均線極致壓縮後一陽穿多線 (v11)
 ├── scan_task3.py                          # 無人值守盤後全市場掃描與多工作表 Excel/CSV 報表匯出腳本
 ├── backtest_ma_squeeze.py                 # 均線壓縮策略單一參數組合歷史回測腳本 (v5)
