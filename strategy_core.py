@@ -331,6 +331,32 @@ class TechnicalIndicators:
         df[f'ATR{period}'] = tr.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
         return df
 
+    @staticmethod
+    def calc_candle_ratios(row) -> Dict[str, float]:
+        """以當日 K 棒高低點總振幅（High - Low）為 1，計算上引佔比、實體佔比、下引佔比。"""
+        try:
+            o = float(row.get('Open', np.nan))
+            h = float(row.get('High', np.nan))
+            l = float(row.get('Low', np.nan))
+            c = float(row.get('Close', np.nan))
+            if any(pd.isna([o, h, l, c])) or h < l:
+                return {"上引佔比": np.nan, "實體佔比": np.nan, "下引佔比": np.nan}
+            rng = h - l
+            if rng <= 1e-8:
+                return {"上引佔比": 0.0, "實體佔比": 0.0, "下引佔比": 0.0}
+            upper = max(h - max(o, c), 0.0) / rng
+            body = abs(c - o) / rng
+            lower = max(min(o, c) - l, 0.0) / rng
+            return {
+                "上引佔比": round(upper, 4),
+                "實體佔比": round(body, 4),
+                "下引佔比": round(lower, 4)
+            }
+        except Exception:
+            return {"上引佔比": np.nan, "實體佔比": np.nan, "下引佔比": np.nan}
+
+CANDLE_RATIO_COLUMNS = ["上引佔比", "實體佔比", "下引佔比"]
+
 class MarketRegimeFilter:
     @staticmethod
     def evaluate(session, backtest_date_obj=None):

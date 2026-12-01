@@ -151,7 +151,10 @@ def _format_scan_excel_sheet(writer, sheet_name: str = "Sheet1"):
             "朱氏_大量變盤高點",
             "朱氏_大量變盤低點",
             "朱氏_5MA乖離率(%)",
-            "朱氏_硬停損參考價"
+            "朱氏_硬停損參考價",
+            "上引佔比",
+            "實體佔比",
+            "下引佔比"
         }
         headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
         for col_idx, col_name in enumerate(headers, start=1):
@@ -207,6 +210,9 @@ def _build_app_scan_columns(config_dict: dict, div_pairs: list, existing_cols=No
         if col not in all_cols:
             all_cols.append(col)
     for col in core.ZHU_SYSTEM_COLUMNS:
+        if col not in all_cols:
+            all_cols.append(col)
+    for col in core.CANDLE_RATIO_COLUMNS:
         if col not in all_cols:
             all_cols.append(col)
     return all_cols
@@ -1083,7 +1089,8 @@ elif selected_page == "🚀 全市場智慧掃描":
                                 "MACD金叉判定": "✅ 是" if best_row['MACD_Cross_Recent'] else "❌ 否",
                                 "進場位置建議": rec_status, "盤整過濾": "✅ 盤整中" if last_expert['RSI盤整'] else "趨勢盤",
                                 "建議水位": core.ExpertTradingStrategy.get_position_advice(last_expert['多空指標數']),
-                                "多週期KD": core.ExpertTradingStrategy.get_multi_tf_advice(last_expert['週KD多'], last_expert['日KD多'])
+                                "多週期KD": core.ExpertTradingStrategy.get_multi_tf_advice(last_expert['週KD多'], last_expert['日KD多']),
+                                **core.TechnicalIndicators.calc_candle_ratios(best_row)
                             }
                             
                             dynamic_metrics = core.ScanEngine.get_all_metrics(best_row, adv_src)
