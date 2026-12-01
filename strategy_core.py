@@ -654,6 +654,26 @@ class LongLowerShadowBreakoutStrategy:
 
 class MA240PullbackRightSideStrategy:
     @staticmethod
+    def _check_break_prev_high_vol_red_series(df):
+        close = df['Close'].astype(float)
+        open_p = df['Open'].astype(float)
+        high = df['High'].astype(float)
+        low = df['Low'].astype(float)
+        vol = df['Volume'].astype(float)
+        vol_ma5_prev = vol.rolling(5, min_periods=1).mean().shift(1)
+
+        range_hl = (high - low).replace(0, 1e-8)
+        upper_shadow = high - pd.concat([open_p, close], axis=1).max(axis=1)
+        body = (close - open_p).abs()
+
+        # 當日收盤過前1日高點 且 出量紅K 且 長上影極小（上影線 <= 振幅15% 且 上影線 <= 實體35%）
+        is_red = close > open_p
+        break_prev_h = close > high.shift(1)
+        vol_surge = (vol > vol.shift(1)) & (vol >= vol_ma5_prev * 1.2)
+        tiny_upper_shadow = ((upper_shadow / range_hl) <= 0.15) & (upper_shadow <= body * 0.35)
+        return (is_red & break_prev_h & vol_surge & tiny_upper_shadow).fillna(False)
+
+    @staticmethod
     def evaluate_phase1(df):
         if len(df) < 25:
             return pd.Series(False, index=df.index)
@@ -661,11 +681,14 @@ class MA240PullbackRightSideStrategy:
         ma5, ma20 = close.rolling(5).mean(), close.rolling(20).mean()
         
         cond_red_ma5 = (close > open_p) & (close >= ma5)
+        cond_break_prev_h = MA240PullbackRightSideStrategy._check_break_prev_high_vol_red_series(df)
+        cond_trigger = cond_red_ma5 | cond_break_prev_h
+
         cond_base_support = low.rolling(3).min() >= low.rolling(10).min()
         cond_bias = ((close - ma20) / (ma20 + 1e-8) * 100).between(-8.0, 6.0)
         cond_ma20_stable = ma20 >= ma20.shift(3) * 0.985
         
-        return (cond_red_ma5 & cond_base_support & cond_bias & cond_ma20_stable).fillna(False)
+        return (cond_trigger & cond_base_support & cond_bias & cond_ma20_stable).fillna(False)
 
     @staticmethod
     def evaluate_phase2(long_df):
@@ -674,6 +697,7 @@ class MA240PullbackRightSideStrategy:
             
         close = long_df['Close']
         open_p = long_df['Open']
+        high = long_df['High']
         low = long_df['Low']
         vol = long_df['Volume']
         
@@ -684,6 +708,9 @@ class MA240PullbackRightSideStrategy:
         
         cur_close = float(close.iloc[-1])
         cur_open = float(open_p.iloc[-1])
+        cur_high = float(high.iloc[-1])
+        cur_low = float(low.iloc[-1])
+        prev_high = float(high.iloc[-2]) if len(high) > 1 else cur_high
         cur_ma240 = float(ma240.iloc[-1])
         cur_ma60 = float(ma60.iloc[-1])
         cur_ma20 = float(ma20.iloc[-1])
@@ -719,18 +746,31 @@ class MA240PullbackRightSideStrategy:
             score_ma += 1.0
         if cur_ma20 >= cur_ma60:
             score_ma += 0.5
+
+        vol_lots = vol / 1000.0
+        cur_vol = float(vol_lots.iloc[-1])
+        prev_vol = float(vol_lots.iloc[-2]) if len(vol_lots) > 1 else float(vol_lots.iloc[-1])
+        vol_ma5_prev = float(vol_lots.iloc[-6:-1].mean()) if len(vol_lots) >= 6 else prev_vol
+
+        range_hl = max(cur_high - cur_low, 1e-8)
+        upper_shadow = cur_high - max(cur_open, cur_close)
+        body = abs(cur_close - cur_open)
+        is_break_prev_h_vol_red = (
+            (cur_close > cur_open)
+            and (cur_close > prev_high)
+            and (cur_vol > prev_vol)
+            and (cur_vol >= vol_ma5_prev * 1.2)
+            and ((upper_shadow / range_hl) <= 0.15)
+            and (upper_shadow <= body * 0.35)
+        )
             
         score_right = 0.0
         if cur_close > cur_open:
             score_right += 1.0
-        if cur_close >= cur_ma5:
+        if cur_close >= cur_ma5 or is_break_prev_h_vol_red:
             score_right += 1.0
         if cur_close >= cur_ma240:
             score_right += 0.5
-            
-        vol_lots = vol / 1000.0
-        cur_vol = float(vol_lots.iloc[-1])
-        prev_vol = float(vol_lots.iloc[-2]) if len(vol_lots) > 1 else float(vol_lots.iloc[-1])
         
         score_vol = 0.0
         if cur_vol > prev_vol:
